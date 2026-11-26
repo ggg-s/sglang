@@ -7,6 +7,7 @@ import pkgutil
 import time
 
 from . import (
+    ascend_split,
     control_wakeup,
     decode_overlap,
     destination_cache,
@@ -769,18 +770,61 @@ HOOKS.update(
 )
 
 
+# Ascend uses native transfer and attention. Only install the hooks needed for
+# token splitting, even when the CUDA Remote Attention plugin is installed.
+ASCEND_SPLIT_HOOKS = {
+    target: hook
+    for target, hook in HOOKS.items()
+    if hook
+    in (
+        destination_cache.send_metadata,
+        dsv41_remote.commit,
+        dsv4_split_prefill.select_swa_prealloc_start,
+        dsv4_split_prefill.send_states,
+        pd_mesh.bootstrap,
+        pd_mesh.parse_transfer,
+        qwen_split_prefill.init_input,
+        qwen_split_prefill.set_metadata,
+        qwen_split_prefill.clear_metadata,
+        qwen_split_prefill.time_suffix_forward,
+        qwen_split_prefill.next_batch,
+        qwen_split_prefill.prebuilt,
+        qwen_split_prefill.create_sender,
+        qwen_split_prefill.can_prefill_before_bootstrap,
+        qwen_split_prefill.finalize_bootstrap,
+        qwen_hybrid_pd.snapshot_prefill_admission,
+        pre_layerwise.send_chunk,
+        decode_overlap.after_result,
+        decode_overlap.process_last_batch_early,
+    )
+}
+ASCEND_SPLIT_HOOKS.update(
+    {
+        "sglang.srt.managers.scheduler.Scheduler.__init__": ascend_split.scheduler_init,
+        "sglang.srt.mem_cache.common.release_kv_cache": ascend_split.release_kv,
+    }
+)
+
+
 def register_hooks():
     from sglang.srt.environ import envs
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.utils import is_npu
 
     from .interfaces import check_runtime_interfaces
 
     # Resolve and signature-check the whole set before changing any target.
     # SGLang logs plugin failures, so the Scheduler init hook also verifies
     # that the loader actually applied every registration before serving.
-    check_runtime_interfaces()
-    envs.SGLANG_MOONCAKE_SEND_LOCK.get()
-    for target, hook in HOOKS.items():
+    if is_npu():
+        if os.environ.get("HANDOFF_HYBRID_SPLIT_PREFILL") != "1":
+            return
+        hooks = ASCEND_SPLIT_HOOKS
+    else:
+        check_runtime_interfaces()
+        envs.SGLANG_MOONCAKE_SEND_LOCK.get()
+        hooks = HOOKS
+    for target, hook in hooks.items():
         function = pkgutil.resolve_name(target)
         positional = []
         keywords = {}
@@ -790,5 +834,5 @@ def register_hooks():
             elif param.kind == param.KEYWORD_ONLY:
                 keywords[param.name] = None
         inspect.signature(hook).bind(function, *positional, **keywords)
-    for target, hook in HOOKS.items():
+    for target, hook in hooks.items():
         HookRegistry.register(target, hook, HookType.AROUND)

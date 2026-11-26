@@ -135,14 +135,12 @@ def select_swa_prealloc_start(
             extra_swa_budget=extra_swa_budget,
         )
 
-    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
-
     req, receiver = decode_req.req, decode_req.kv_receiver
     eligible = (
         prefix_len == 0
         and fill_len == len(req.origin_input_ids)
         and not decode_req.is_rebootstrap
-        and type(receiver) is MooncakeKVReceiver
+        and split.supports_receiver(controller, receiver)
         and not receiver.require_staging
         and split.request_blocker(req) is None
         and controller.split_prefill_outstanding
@@ -223,6 +221,11 @@ def advertise(queue, dr):
         controller, receiver, len(req.origin_input_ids), min_cut, offer
     )
     receiver._dsv4_split_window = (controller.dsv4_split_schema, start, pages)
+    if getattr(controller, "dsv4_split_c4_ring", False):
+        receiver._dsv4_split_c4_ring = (
+            int(req.kv.req_pool_idx),
+            rows.get_dsv4_c4_state_ring_size(),
+        )
     split.log_decision(
         controller,
         req,
@@ -238,20 +241,31 @@ def advertise(queue, dr):
 def encode_offer(receiver):
     schema, start, pages = receiver._dsv4_split_window
     min_cut, chunk_cap = receiver._hybrid_split_limits
-    return (
-        WIRE
-        + json.dumps(
-            [schema, min_cut, chunk_cap, start, pages], separators=(",", ":")
-        ).encode()
-    )
+    offer = [schema, min_cut, chunk_cap, start, pages]
+    c4_ring = getattr(receiver, "_dsv4_split_c4_ring", None)
+    if c4_ring is not None:
+        offer.append(c4_ring)
+    return WIRE + json.dumps(offer, separators=(",", ":")).encode()
 
 
 def parse_offer(peer, frame):
     try:
         offer = json.loads(frame[len(WIRE) :])
-        if not isinstance(offer, list) or len(offer) != 5:
+        if not isinstance(offer, list) or len(offer) not in (5, 6):
             return
-        schema, min_cut, chunk_cap, start, pages = offer
+        schema, min_cut, chunk_cap, start, pages, *ring = offer
+        if ring:
+            ring = ring[0]
+            if not (
+                isinstance(ring, list)
+                and len(ring) == 2
+                and all(type(n) is int for n in ring)
+                and ring[0] >= 0
+                and ring[1] >= 8
+                and ring[1] % 4 == 0
+                and (ring[0] + 1) * ring[1] <= 2**31
+            ):
+                return
         if (
             type(schema) is str
             and len(schema) == 64
@@ -266,6 +280,8 @@ def parse_offer(peer, frame):
         ):
             peer._hybrid_split_limits = min_cut, chunk_cap
             peer._dsv4_split_window = schema, start, pages
+            if ring:
+                peer._dsv4_split_c4_ring = tuple(ring)
     except (ValueError, RecursionError):
         pass  # An unrecognized offer leaves native PD available.
 
@@ -277,6 +293,8 @@ def compatible_offer(controller, peer, length, min_cut):
     page = controller.split_prefill_page_size
     return (
         schema == getattr(controller, "dsv4_split_schema", None)
+        and bool(getattr(peer, "_dsv4_split_c4_ring", None))
+        == getattr(controller, "dsv4_split_c4_ring", False)
         and min_cut % page == start % page == 0
         and start
         <= window_start(min_cut, controller.scheduler.sliding_window_size, page)
@@ -301,6 +319,9 @@ def seal(controller, req, cut):
         )
     for peer, pages in destinations:
         peer._dsv4_split_swa_destination = pages
+        if getattr(controller, "split_prefill_ascend", False):
+            peer._dsv4_split_c128_page_size = controller.dsv4_split_c128_page_size
+            peer._dsv4_split_cut = cut
 
 
 def send_states(
@@ -338,6 +359,13 @@ def send_states(
                 )
                 return -1
             dst[i] = pages
+    c128_page = getattr(req, "_dsv4_split_c128_page_size", None)
+    if c128_page is not None:
+        from .ascend_split import remap_dsv4_states
+
+        if not remap_dsv4_states(req, types, src, dst, c128_page):
+            logger.error("Ascend Flash split state indices do not cover the cut")
+            return -1
     # The cut ends on a full C128 block. Native PD's C128 indices describe
     # the full prompt's pending block, which the suffix forward will produce.
     src[types.index(StateType.DSV4_REQUEST_STATE)] = None

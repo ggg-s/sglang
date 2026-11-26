@@ -77,6 +77,30 @@ For the opt-in adaptive suffix cap, set `HANDOFF_SPLIT_CAP_AUTO=1` on D and
 forwards with CUDA events and advertises the TP-agreed suffix limit separately
 from the chunk cap. See the
 [H100 SWE-bench experiment](validation/qwen-split-prefill-adaptive-h100.md).
+
+### Ascend split prefill
+
+Start both roles with native `--device npu --disaggregation-transfer-backend ascend`
+and their usual MemFabric configuration. Install the `remote_attn` plugin and
+set these variables on both roles:
+
+```bash
+export SGLANG_PLUGINS=remote_attn
+export HANDOFF_HYBRID_SPLIT_PREFILL=1
+export HANDOFF_SPLIT_ADAPTIVE=1
+```
+
+This path uses same-TP PD with direct device KV allocation. It supports dense
+MHA pools and the native DeepSeek-V4 Flash NPU pool with page-aligned cuts.
+Run with plain TP and speculation disabled. The offer and actual cut travel
+over native Ascend PD, and the feedback loop times the NPU forward stream.
+For a fixed-cut comparison, set `HANDOFF_SPLIT_ADAPTIVE=0` on both roles and
+`HANDOFF_SPLIT_SUFFIX_TOKENS` on P. Choose a suffix that leaves a page-aligned
+cut within D's offer. Set `HANDOFF_HYBRID_SPLIT_PREFILL=0` for the native PD
+baseline.
+
+### CUDA Remote Attention
+
 Remote attention serves D2D migrations. Experimental P-to-D Remote attention
 requires `HANDOFF_EXPERIMENTAL_PD_REMOTE=1` on both roles. To compare it with
 split, also set `HANDOFF_HYBRID_SPLIT_PREFILL=0`. The **V3 wire** advertises a
@@ -224,8 +248,9 @@ parameters/defaults, request/KV and batch fields, transfer registration/task fie
 KVArgs annotations, staging state initialization and typed environment declarations. Installed preflight resolves the loaded modules rather
 than a checkout; plugin registration repeats these checks before registering hooks.
 Source-only checks validate the selected checkout with the same contract list.
-These checks do not start a server or validate GPU transfer correctness. Ordinary
-package installation without `HANDOFF_CTL_DIR` registers no hooks.
+These checks do not start a server or validate GPU transfer correctness.
+CUDA handoff requires `HANDOFF_CTL_DIR`. Ascend split registers its PD hooks
+when `HANDOFF_HYBRID_SPLIT_PREFILL=1`.
 The boundary audit and its validation limits are recorded in
 [the upstream interface audit](validation/UPSTREAM-INTERFACE-AUDIT.md).
 

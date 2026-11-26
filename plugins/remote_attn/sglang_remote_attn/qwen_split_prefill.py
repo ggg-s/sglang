@@ -1,4 +1,4 @@
-"""Cache-aware split PD using native Mooncake completion and local KV."""
+"""Cache-aware split PD using native transport completion and local KV."""
 
 import logging
 import math
@@ -59,19 +59,22 @@ def configure(controller):
     if value not in ("0", "1"):
         raise ValueError("HANDOFF_HYBRID_SPLIT_PREFILL must be 0 or 1")
     dsv4 = getattr(controller, "dsv4_split_schema", None)
+    ascend = getattr(controller, "split_prefill_ascend", False)
     # The paged DSV4 adapter is enabled explicitly while full-model parity
     # and performance are being validated.
     dsv4_enabled = dsv4 and os.environ.get("HANDOFF_HYBRID_SPLIT_PREFILL") == "1"
     controller.split_prefill = (
         value == "1"
-        and controller.config.mode == "remote"
+        and (ascend or controller.config.mode == "remote")
         and (
             getattr(controller, "hybrid_gdn", False)
             or not getattr(controller, "dsv41_layerwise", False)
             or bool(dsv4_enabled)
         )
     )
-    controller.split_prefill_page_size = controller.pool.page_size if dsv4 else 1
+    controller.split_prefill_page_size = (
+        controller.pool.page_size if dsv4 or ascend else 1
+    )
     if controller.split_prefill:
         from sglang.srt.runtime_context import get_disagg
 
@@ -260,7 +263,7 @@ def configure(controller):
             controller.split_prefill_auto_cap = quantize_suffix_cap(
                 controller.split_prefill_chunk_size
             )
-        if not getattr(controller, "hybrid_gdn", False):
+        if not ascend and not getattr(controller, "hybrid_gdn", False):
             from .remote_data_plane import Visibility
 
             controller.pd_visibility = Visibility(
@@ -473,6 +476,16 @@ def publish_decode_offer(controller, receiver, length, min_cut, offer):
     receiver._hybrid_split_decode_priority = defer > 0
 
 
+def supports_receiver(controller, receiver):
+    if getattr(controller, "split_prefill_ascend", False):
+        from sglang.srt.disaggregation.ascend.conn import AscendKVReceiver
+
+        return type(receiver) is AscendKVReceiver
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
+
+    return type(receiver) is MooncakeKVReceiver
+
+
 def advertise(queue, dr, decode_prefix_len):
     scheduler = queue.scheduler
     controller = getattr(scheduler, "_pre_layerwise", None)
@@ -482,8 +495,6 @@ def advertise(queue, dr, decode_prefix_len):
         from . import dsv4_split_prefill
 
         return dsv4_split_prefill.advertise(queue, dr)
-    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
-
     receiver, req = dr.kv_receiver, dr.req
     if getattr(receiver, "_hybrid_split_offer_checked", False):
         return
@@ -491,12 +502,17 @@ def advertise(queue, dr, decode_prefix_len):
     length = len(req.origin_input_ids)
     # D accepts up to half the prompt as suffix, processed in bounded chunks.
     # P chooses the actual cut after matching its own prefix cache.
-    min_cut = (length + 1) // 2
+    page = controller.split_prefill_page_size
+    min_cut = ((length + 1) // 2 + page - 1) // page * page
     reason = request_blocker(req)
     if dr.is_rebootstrap or decode_prefix_len:
         reason = "decode_already_owns_prefix"
-    elif type(receiver) is not MooncakeKVReceiver:
-        reason = "non_mooncake_receiver"
+    elif not supports_receiver(controller, receiver):
+        reason = (
+            "non_ascend_receiver"
+            if getattr(controller, "split_prefill_ascend", False)
+            else "non_mooncake_receiver"
+        )
     elif reason is None and length - min_cut < min_suffix_tokens(length):
         reason = "decode_suffix_too_short"
     if reason is None and (
@@ -510,9 +526,19 @@ def advertise(queue, dr, decode_prefix_len):
     if offer is not None:
         if offer.suffix_cap:
             min_cut = max(min_cut, length - offer.suffix_cap)
-        controller.split_prefill_outstanding += 1
-        req._hybrid_split_reservation = controller
-        publish_decode_offer(controller, receiver, length, min_cut, offer)
+            min_cut = (min_cut + page - 1) // page * page
+        floor = (
+            MIN_SUFFIX_TOKENS
+            if controller.split_prefill_adaptive
+            else min_suffix_tokens(length)
+        )
+        if page > 1 and min_cut > length - floor:
+            release_reservation(req)
+            offer, reason = None, "decode_suffix_too_short"
+        else:
+            controller.split_prefill_outstanding += 1
+            req._hybrid_split_reservation = controller
+            publish_decode_offer(controller, receiver, length, min_cut, offer)
     log_decision(
         controller,
         req,
@@ -537,14 +563,18 @@ def release_reservation(req):
 
 
 def offered_limits(req, controller):
-    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender
+    ascend = getattr(controller, "split_prefill_ascend", False)
+    if ascend:
+        from sglang.srt.disaggregation.ascend.conn import AscendKVSender as Sender
+    else:
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender as Sender
 
     reason = request_blocker(req)
     if reason is not None:
         return None, reason
     sender = req.disagg_kv_sender
-    if type(sender) is not MooncakeKVSender:
-        return None, "non_mooncake_sender"
+    if type(sender) is not Sender:
+        return None, "non_ascend_sender" if ascend else "non_mooncake_sender"
     if req.start_send_idx or req.kv.holds_kv:
         return None, "prefill_already_started"
     manager = sender.kv_mgr
@@ -783,9 +813,11 @@ def seal(req, end_idx):
         ):
             raise RuntimeError("hybrid split prefill frontier changed before send")
         # Native sender derives its final envelope from curr_idx == total.
-        # D registered the entire row; native Mooncake writes the prefix slice.
+        # D registered the entire row; the native sender writes the prefix slice.
         sender.num_kv_indices = count
-        if page > 1 and not getattr(sender.kv_mgr, "is_dummy_cp_rank", False):
+        if getattr(controller, "dsv4_split_schema", None) and not getattr(
+            sender.kv_mgr, "is_dummy_cp_rank", False
+        ):
             from . import dsv4_split_prefill
 
             dsv4_split_prefill.seal(controller, req, cut)
@@ -864,7 +896,9 @@ def commit(queue, dr, *, keep_receiver):
     reservation = getattr(req, "_hybrid_split_inflight_reservation", None)
     if reservation is not None:
         reservation.shrink(length - cut)
-    controller.pd_visibility.receive()
+    # Ascend uses the native PD completion from MemFabric device writes.
+    if not getattr(controller, "split_prefill_ascend", False):
+        controller.pd_visibility.receive()
     if paged:
         from .dsv4_split_prefill import trim_swa
 
@@ -948,9 +982,14 @@ def _time_split_forward(controller, original, worker, batch, *args, **kwargs):
     # Keep the events with this result, even when another forward launches
     # before the scheduler processes it.
     tokens = batch.batch_size() if phase == "decode" else batch.extend_num_tokens
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    stream = torch.cuda.current_stream()
+    device_module = (
+        controller.scheduler.device_module
+        if getattr(controller, "split_prefill_ascend", False)
+        else torch.cuda
+    )
+    start = device_module.Event(enable_timing=True)
+    end = device_module.Event(enable_timing=True)
+    stream = device_module.current_stream()
     start.record(stream)
     result = original(worker, batch, *args, **kwargs)
     end.record(stream)
@@ -1127,6 +1166,12 @@ def next_batch(original, scheduler, running_batch):
     batch.is_prefill_only = middle
     first_chunk = req.extend_batch_idx == 0
     batch.prepare_for_extend(reuse_preallocated_kv=True)
+    if getattr(controller, "split_prefill_ascend", False) and getattr(
+        controller, "dsv4_split_schema", None
+    ):
+        from .ascend_split import prepare_dsv4_suffix
+
+        prepare_dsv4_suffix(batch, req)
     batch._hybrid_split_extend = True
     if getattr(controller, "split_dpa", False):
         # Native decode and idle reach this same gather via original(). A

@@ -1602,6 +1602,42 @@ class TestSplitPD(CustomTestCase):
         ):
             self._check_dsv4_split(adaptive=True)
 
+    def test_ascend_flash_transfers_states_at_the_adaptive_cut(self):
+        """The full-prompt C128 pages and C4 ring rows are not the cut payload."""
+        with patch.dict(
+            os.environ,
+            {"HANDOFF_HYBRID_SPLIT_PREFILL": "1", "HANDOFF_SPLIT_ADAPTIVE": "1"},
+        ):
+            self._check_dsv4_split(adaptive=True, ascend=True)
+
+    def test_ascend_dense_offer_and_cut_use_physical_pages(self):
+        with patch.dict(os.environ, {"HANDOFF_SPLIT_ADAPTIVE": "1"}):
+            d = self.controller("decode")
+            p = self.controller()
+            for controller in (p, d):
+                controller.split_prefill_ascend = True
+                controller.pool.page_size = 128
+                self.split.configure(controller)
+        d.split_prefill_decode_budget.share = 0.5
+        self.receiver_type = type("AscendKVReceiver", (self.receiver_type,), {})
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang.srt.disaggregation.ascend.conn": NS(
+                    AscendKVReceiver=self.receiver_type
+                )
+            },
+        ):
+            length = 16385
+            receiver = self.offer(d, length=length).kv_receiver
+        min_cut, chunk = receiver._hybrid_split_limits
+        self.assertEqual(min_cut, 8320)
+        self.assertEqual(receiver._hybrid_split_suffix_cap, 8065)
+        cut, reason = self.split.select_cut(
+            p, length, 0, (min_cut, chunk, 8065), rates=(16000, 8000)
+        )
+        self.assertEqual((cut, reason), (8320, "selected"))
+
     def test_dsv4_adaptive_keeps_offer_with_invalid_optional_hints(self):
         """Bad cap/rate hints previously erased a valid paged cut on P."""
         with patch.dict(
@@ -1642,6 +1678,7 @@ class TestSplitPD(CustomTestCase):
         self,
         *,
         adaptive,
+        ascend=False,
         invalid_hints=False,
         dspark=False,
         dpa=False,
@@ -1659,6 +1696,37 @@ class TestSplitPD(CustomTestCase):
         state_type = definitions(
             ROOT, "python/sglang/srt/disaggregation/base/conn.py", owner="StateType"
         )
+        if ascend:
+            import numpy as np
+
+            ascend_states = definitions(
+                ROOT,
+                "python/sglang/srt/disaggregation/ascend/conn.py",
+                owner="AscendStateType",
+            )
+            c4_indices = definitions(
+                ROOT,
+                "python/sglang/srt/mem_cache/deepseek_v4_compress_state.py",
+                owner="c4_state_transfer_indices",
+            )
+            c4_indices.__globals__["np"] = np
+            self.sender_type = type("AscendKVSender", (self.sender_type,), {})
+            self.receiver_type = type("AscendKVReceiver", (self.receiver_type,), {})
+            self.stack.enter_context(
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sglang.srt.disaggregation.ascend.conn": NS(
+                            AscendStateType=ascend_states,
+                            AscendKVSender=self.sender_type,
+                            AscendKVReceiver=self.receiver_type,
+                        ),
+                        "sglang.srt.mem_cache.deepseek_v4_compress_state": NS(
+                            c4_state_transfer_indices=c4_indices,
+                        ),
+                    },
+                )
+            )
         if pcp:
             manager_type = definitions(
                 ROOT,
@@ -1736,6 +1804,10 @@ class TestSplitPD(CustomTestCase):
             state_types += [state_type.SWA, state_type.REQUEST_ROW]
             dst_state_indices += [[48, 91], [9]]
             src_state_indices += [[25], [4]]
+        if ascend:
+            state_types += [ascend_states.DSV4_C128, ascend_states.DSV4_C4_STATE]
+            dst_state_indices += [[101, 102, 103, 104], [4, 5, 6, 7, 0, 1, 2]]
+            src_state_indices += [[41, 42, 43], [74, 75, 76, 77]]
         manager = NS(
             kv_shard_size=1,
             kv_args=NS(state_types=state_types),
@@ -1760,6 +1832,11 @@ class TestSplitPD(CustomTestCase):
             controller.hf_config = NS(model_type="deepseek_v4")
             controller.dsv4_split_dspark = dspark
             controller.schema_signature = {"ratios": [0, 4, 128]}
+            if ascend:
+                controller.split_prefill_ascend = True
+                controller.dsv4_split_c4_ring = True
+                controller.dsv4_split_c128_page_size = 16
+                continue
             controller.dsv4_split_schema = flash.schema_id(
                 controller,
                 manager,
@@ -1806,7 +1883,9 @@ class TestSplitPD(CustomTestCase):
         req.kv.set_evicted_seqlen(component_type.SWA, start)
         req.time_stats = NS(set_wait_queue_entry_time=lambda: None)
         rows = torch.arange(length).reshape(1, -1)
-        prealloc.req_to_token_pool = NS(req_to_token=rows)
+        prealloc.req_to_token_pool = NS(
+            req_to_token=rows, get_dsv4_c4_state_ring_size=lambda: 8
+        )
         mapped = (
             list(range(93, 82, -1))
             if adaptive
@@ -1970,7 +2049,10 @@ class TestSplitPD(CustomTestCase):
                 self.split.seal(dummy, cut)
                 self.assertEqual(dummy_sender.num_kv_indices, sender.num_kv_indices)
         sent = flash.send_states(
-            lambda _, target, indices, *_args: (target.dst_state_indices, indices),
+            lambda _, target, indices, *_args: (
+                [list(row) for row in target.dst_state_indices],
+                indices,
+            ),
             manager,
             peer,
             src_state_indices,
@@ -1978,6 +2060,9 @@ class TestSplitPD(CustomTestCase):
         )
         cut_pages = [92 if adaptive else 15]
         expected_dst, expected_src = [cut_pages, [7]], [[25], None]
+        if ascend:
+            expected_dst += [[101, 102, 103], [4, 5, 6, 7]]
+            expected_src += [[41, 42, 43], [74, 75, 76, 77]]
         if dspark:
             expected_dst += [cut_pages, [9]]
             expected_src += [[25], [4]]
@@ -2063,6 +2148,47 @@ class TestSplitPD(CustomTestCase):
         self.assertFalse(self.split.commit(queue, dr, keep_receiver=False))
         self.assertEqual(req.kv.get_evicted_seqlen(component_type.SWA), 7936)
         self.assertEqual(d.split_prefill_outstanding, 0)
+
+    def test_ascend_suffix_reuses_native_c128_sidecar_across_pages(self):
+        from sglang_remote_attn import ascend_split
+
+        with patch.object(
+            sys, "path", [str(ROOT / "test/manual/remote_attn"), *sys.path]
+        ):
+            from dsv41_remote_probe_support import definitions
+
+        bundle = definitions(
+            ROOT,
+            "python/sglang/srt/model_executor/forward_batch_info.py",
+            owner="DSV4OutCacheLoc",
+        )
+        batch = NS(
+            req_to_token_pool=NS(
+                c128_page_size=16,
+                req_to_c128_sidecar=torch.tensor([[3, 4], [7, 20]]),
+            ),
+            out_cache_loc=torch.arange(256, 517),
+            token_to_kv_pool_allocator=NS(
+                translate_loc_from_full_to_swa=lambda loc: loc + 128
+            ),
+        )
+        req = NS(prefix_len=1920, extend_end=2181, kv=NS(req_pool_idx=1))
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang.srt.model_executor.forward_batch_info": NS(
+                    DSV4OutCacheLoc=bundle
+                )
+            },
+        ):
+            ascend_split.prepare_dsv4_suffix(batch, req)
+        self.assertEqual(batch.out_cache_loc_dsv4.out_c128_loc.tolist(), [127, 320])
+        self.assertEqual(
+            batch.out_cache_loc_dsv4.out_c4_loc.tolist(), list(range(64, 129))
+        )
+        torch.testing.assert_close(
+            batch.out_cache_loc_dsv4.out_swa_loc, torch.arange(384, 645)
+        )
 
     def test_flash_dspark_reuses_native_bootstrap_layout_check_for_fallback(self):
         import logging
@@ -2954,6 +3080,36 @@ class TestSplitPD(CustomTestCase):
         decode_overlap.after_result(lambda *_: None, d.scheduler, batch, incomplete)
         self.assertFalse(hasattr(incomplete, "_split_suffix_timing"))
         self.assertEqual(d.split_prefill_auto_cap, 13824)
+
+    def test_ascend_decode_event_sample_updates_the_adaptive_offer(self):
+        from sglang_remote_attn import decode_overlap
+
+        with patch.dict(os.environ, {"HANDOFF_SPLIT_ADAPTIVE": "1"}):
+            controller = self.controller("decode")
+        controller.split_prefill_ascend = True
+        worker = NS(model_runner=NS(_pre_layerwise=controller))
+        start = Mock()
+        start.elapsed_time.return_value = 500
+        end = Mock()
+        end.query.return_value = False
+        controller.scheduler.device_module = NS(
+            current_stream=lambda: object(), Event=Mock(side_effect=[start, end])
+        )
+        batch = NS(
+            _hybrid_split_extend=True,
+            forward_mode=NS(is_extend=lambda: True),
+            extend_num_tokens=4096,
+        )
+        result = self.split.time_suffix_forward(lambda *_: NS(), worker, batch)
+        budget = controller.split_prefill_decode_budget
+        self.assertIsNone(budget.suffix_rate)
+
+        def consume(*_):
+            end.query.return_value = True
+
+        decode_overlap.after_result(consume, controller.scheduler, batch, result)
+        self.assertEqual(budget.suffix_rate, 8192)
+        self.assertEqual(budget.offer(4096, 16384, 32768)[1], 4915)
 
     def test_balanced_cut_does_not_depend_on_decode_deferral(self):
         for defer, legacy in (("150", False), ("0", False), ("150", True)):

@@ -6,7 +6,12 @@ def register():
 
     # Installing the package alone must not change ordinary serving processes.
     if not os.environ.get("HANDOFF_CTL_DIR"):
-        return
+        if os.environ.get("HANDOFF_HYBRID_SPLIT_PREFILL") != "1":
+            return
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return
 
     from .hooks import register_hooks
 
