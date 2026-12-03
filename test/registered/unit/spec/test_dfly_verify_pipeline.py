@@ -7,8 +7,36 @@ import torch
 from sglang.srt.speculative import dfly_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+
+class TestDFlyCacheCompatibility(CustomTestCase):
+    def test_tilelang_can_share_only_plain_paged_bf16_kv(self):
+        """A raw FP8 pool or logical top-k indices cannot use the BF16 draft read."""
+        sparse = Mock(spec=dfly_worker_v2.DeepseekSparseAttnBackend)
+        sparse.dsa_prefill_impl = sparse.dsa_decode_impl = "tilelang"
+        sparse.qk_rope_head_dim = 0
+        sparse.attn_dcp_size = 1
+        sparse.hisparse_coordinator = None
+        sparse.use_fused_topk = True
+        sparse.token_to_kv_pool = SimpleNamespace(dtype=torch.bfloat16)
+        hybrid = Mock(spec=dfly_worker_v2.HybridLinearAttnBackend)
+        hybrid.full_attn_backend = sparse
+        worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+        worker.model_runner = SimpleNamespace(attn_backend=hybrid)
+
+        worker.init_attention_backends()
+
+        sparse.token_to_kv_pool.dtype = torch.float8_e4m3fn
+        with self.assertRaisesRegex(ValueError, "TileLang DSA with BF16 KV cache"):
+            worker.init_attention_backends()
+
+        sparse.token_to_kv_pool.dtype = torch.bfloat16
+        sparse.use_fused_topk = False
+        with self.assertRaisesRegex(ValueError, "physical KPool indices"):
+            worker.init_attention_backends()
 
 
 def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):

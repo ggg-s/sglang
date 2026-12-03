@@ -17,6 +17,11 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.moe.utils import (
+    draft_model_build_scope,
+    speculative_moe_a2a_backend_context,
+    speculative_moe_backend_context,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -113,9 +118,11 @@ class DFlyWorkerV2(BaseSpecWorker):
             weight_cache_mode="off",
             weight_cache_socket=None,
         )
-        from sglang.srt.layers.moe.utils import draft_model_build_scope
-
-        with draft_model_build_scope():
+        with (
+            speculative_moe_backend_context(),
+            speculative_moe_a2a_backend_context(),
+            draft_model_build_scope(),
+        ):
             dfly = load_srt_model(
                 model_config=draft_model_config,
                 load_config=load_config,
@@ -202,13 +209,29 @@ class DFlyWorkerV2(BaseSpecWorker):
         sparse = backend.full_attn_backend
         if (
             not isinstance(sparse, DeepseekSparseAttnBackend)
-            or sparse.dsa_prefill_impl != "trtllm"
-            or sparse.dsa_decode_impl != "trtllm"
-            or sparse.dsa_shards_index_k
+            or sparse.qk_rope_head_dim != 0
+            or sparse.attn_dcp_size != 1
+            or sparse.hisparse_coordinator is not None
+            or not sparse.use_fused_topk
         ):
             raise ValueError(
-                "GLM-5.3 DFly2 requires paged TRT-LLM DSA prefill and decode"
+                "GLM-5.3 DFly2 needs physical KPool indices into an unsharded "
+                "NoPE MLA cache. Enable fused DSA top-k and disable HiSparse and DCP."
             )
+
+        # DFly indexes the KV pool directly. Only accept backend pairs whose
+        # fused KPool output contains physical slots in both prefill and verify.
+        impls = (sparse.dsa_prefill_impl, sparse.dsa_decode_impl)
+        if impls == ("trtllm", "trtllm"):
+            return
+        if impls == ("tilelang", "tilelang") and (
+            sparse.token_to_kv_pool.dtype == torch.bfloat16
+        ):
+            return
+        raise ValueError(
+            "GLM-5.3 DFly2 requires paged TRT-LLM DSA or TileLang DSA with "
+            "BF16 KV cache for both prefill and decode."
+        )
 
     def forward_batch_generation(
         self,

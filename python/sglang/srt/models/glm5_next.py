@@ -62,6 +62,8 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     get_num_fused_shared_experts,
     is_moe_input_scattered_across_dp_ranks,
+    speculative_moe_a2a_backend_context,
+    speculative_moe_backend_context,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -1823,7 +1825,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         dfly = getattr(self, "dfly", None)
         if dfly is not None and forward_batch.forward_mode.is_target_verify():
-            dfly.draft_into_verify(input_ids, positions, forward_batch)
+            with (
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+            ):
+                dfly.draft_into_verify(input_ids, positions, forward_batch)
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 

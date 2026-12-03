@@ -452,7 +452,7 @@ class DFlyGlm53DraftModel(nn.Module):
                 request_ids,
                 self.state.topk[i],
                 dtype=torch.float32,
-                scale=self.kv_scales[i],
+                scale=self.kv_scales[i] if kv.dtype == torch.float8_e4m3fn else 1.0,
             )
             hidden, collapsed = layer(hidden, collapsed, history, valid, forward_batch)
             if i == self.dfly_config.correction_layer % len(self.layers):
