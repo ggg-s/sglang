@@ -1023,7 +1023,7 @@ class MetadataBuffers:
                 req.metadata_buffer_index, : len(chunk.logprobs)
             ].copy_(torch.from_numpy(chunk.logprobs))
         # For PD + spec decode
-        if req.hidden_states_tensor is not None:
+        if req.hidden_states_tensor is not None and req.output_topk_p is not None:
             # speculative_eagle_topk should not be greater than 16 currently
             topk = req.output_topk_p.size(0)
 
@@ -1033,17 +1033,18 @@ class MetadataBuffers:
             self.output_topk_index[req.metadata_buffer_index, :topk].copy_(
                 req.output_topk_index
             )
+        if req.hidden_states_tensor is not None:
             self.output_hidden_states[req.metadata_buffer_index].copy_(
                 req.hidden_states_tensor
             )
-            if self.output_dsa_topk_indices is not None:
-                dsa_topk_indices = req.output_dsa_topk_indices
-                if dsa_topk_indices is not None:
-                    self.output_dsa_topk_indices[req.metadata_buffer_index].copy_(
-                        dsa_topk_indices
-                    )
-                else:
-                    self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
+        if self.output_dsa_topk_indices is not None:
+            dsa_topk_indices = req.output_dsa_topk_indices
+            if dsa_topk_indices is not None:
+                self.output_dsa_topk_indices[req.metadata_buffer_index].copy_(
+                    dsa_topk_indices
+                )
+            else:
+                self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
         # Store bootstrap_room for validation on decode side
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
@@ -2044,11 +2045,16 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
-    """{} without injected draft KV; None when this rank has no draft KV entries."""
+    """Describe the speculative state that the decode peer requires."""
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     spec = get_spec()
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if algorithm.is_dfly():
+        return {
+            "algorithm": "DFLY",
+            "num_draft_tokens": spec.speculative_num_draft_tokens,
+        }
     if not algorithm.is_dflash_family():
         return {}
     if not kv_args.num_draft_entries:

@@ -1730,6 +1730,11 @@ class Scheduler(
         output_dsa_topk_indices_dim = get_dsa_seed_metadata_dim(
             self.model_config.hf_config
         )
+        if self.spec_algorithm.is_dfly() and self.draft_worker is not None:
+            config = self.draft_worker.dfly_config
+            disagg_hidden_size = self.model_config.hidden_size
+            disagg_hidden_states_dtype = self.tp_worker.model_runner.dtype
+            output_dsa_topk_indices_dim = config.num_layers * config.target_index_topk
 
         if (
             self.disaggregation_mode == DisaggregationMode.DECODE

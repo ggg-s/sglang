@@ -429,8 +429,11 @@ class CommonKVManager(BaseKVManager):
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
-        self.exchange_aux_item_lens = self.customized_info_enabled or (
-            get_disagg().disaggregation_max_top_logprobs_num
+        self.spec_kv_layout = get_spec_kv_layout(args)
+        self.exchange_aux_item_lens = (
+            self.customized_info_enabled
+            or (self.spec_kv_layout or {}).get("algorithm") == "DFLY"
+            or get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
         )
         # Decode reports this at registration: with a radix cache it reuses
@@ -441,7 +444,6 @@ class CommonKVManager(BaseKVManager):
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
-        self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
         self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
         self.is_mla_backend = is_mla_backend
@@ -1689,6 +1691,17 @@ class CommonKVManager(BaseKVManager):
                     "DeepSeek-V4.1 DSpark PD requires the same TP size on both "
                     "servers (including prefill CP ranks for MLA)"
                 )
+
+        prefill_uses_dfly = (info.spec_kv_layout or {}).get("algorithm") == "DFLY"
+        decode_uses_dfly = (self.spec_kv_layout or {}).get("algorithm") == "DFLY"
+        if (prefill_uses_dfly or decode_uses_dfly) and (
+            info.spec_kv_layout != self.spec_kv_layout
+            or info.attn_tp_size != self.attn_tp_size
+        ):
+            raise RuntimeError(
+                "DFly2 PD requires both peers to enable DFLY with matching block "
+                "size and attention TP size."
+            )
 
         # None (draftless PP stage, state-only draft) skips the check.
         if (

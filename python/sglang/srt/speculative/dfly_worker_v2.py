@@ -32,6 +32,7 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
 )
 from sglang.srt.model_loader import get_model as load_srt_model
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -48,7 +49,12 @@ from sglang.srt.speculative.dflash_utils import (
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dflash_sampling_verify_available,
 )
-from sglang.srt.speculative.dfly_utils import DFlyRequestState
+from sglang.srt.speculative.dfly_utils import (
+    DFlyPDSeed,
+    DFlyRequestState,
+    dfly_topk_to_local_slots,
+    dfly_topk_to_token_positions,
+)
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -57,6 +63,7 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_each,
     record_stream_for_v2_verify,
 )
+from sglang.srt.utils.device import async_h2d_stack
 
 logger = logging.getLogger(__name__)
 
@@ -260,16 +267,54 @@ class DFlyWorkerV2(BaseSpecWorker):
             return result
         logits_output = result.logits_output
         bs = batch.batch_size()
-        self.state.write(
-            req_pool_indices=batch.req_pool_indices,
-            hidden=logits_output.hidden_states[:bs],
-            topk=self._topk_capture[:, :bs],
-        )
+        hidden = logits_output.hidden_states[:bs]
+        topk = self._topk_capture[:, :bs]
+        if get_disagg().disaggregation_mode == "prefill":
+            req_to_token = batch.req_to_token_pool.req_to_token
+            token_positions = torch.stack(
+                [
+                    dfly_topk_to_token_positions(
+                        req_to_token[:, :seq_len]
+                        .index_select(0, batch.req_pool_indices[i : i + 1])
+                        .squeeze(0),
+                        topk[:, i],
+                    )
+                    for i, seq_len in enumerate(batch.seq_lens_cpu.tolist())
+                ]
+            )
+            result.dfly_pd_seed = DFlyPDSeed(hidden.clone(), token_positions.flatten(1))
+        else:
+            self.state.write(
+                req_pool_indices=batch.req_pool_indices,
+                hidden=hidden,
+                topk=topk,
+            )
         logits_output.hidden_states = None
         result.next_draft_input = make_draft_input_v2(
             bonus_tokens=result.next_token_ids, new_seq_lens=batch.seq_lens
         )
         return result
+
+    def seed_disagg_decode(self, batch: ScheduleBatch) -> None:
+        hidden = async_h2d_stack(
+            [req.hidden_states_tensor for req in batch.reqs], device=self.device
+        )
+        token_positions = async_h2d_stack(
+            [req.output_dsa_topk_indices for req in batch.reqs], device=self.device
+        )
+        topk = dfly_topk_to_local_slots(
+            batch.req_to_token_pool.req_to_token,
+            batch.req_pool_indices,
+            token_positions,
+        ).view(-1, self.dfly_config.num_layers, self.dfly_config.target_index_topk)
+        self.state.write(
+            req_pool_indices=batch.req_pool_indices,
+            hidden=hidden,
+            topk=topk.transpose(0, 1),
+        )
+        for req in batch.reqs:
+            req.hidden_states_tensor = None
+            req.output_dsa_topk_indices = None
 
     def _forward_idle(self, on_publish):
         next_draft_input = make_draft_input_v2(

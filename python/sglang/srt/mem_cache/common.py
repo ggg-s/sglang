@@ -284,11 +284,13 @@ def retraction_needs_rebootstrap(
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
-    # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    # Prefill recomputes KV for pools without host backup, and reseeds DFly2's
+    # per-request state, which is owned by the worker outside the KV pool.
+    return (
+        get_spec().speculative_algorithm == "DFLY"
+        or isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator)
+        or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    )
 
 
 def backup_kv_cache(
@@ -300,8 +302,14 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
+    if backend == "none":
+        return False
     state = token_to_kv_pool_allocator.state
-    if backend == "none" or (state is not None and not state.backs_up_state):
+    if (
+        state is not None
+        and not state.backs_up_state
+        and get_spec().speculative_algorithm != "DFLY"
+    ):
         return False
     if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
         if not req.resumable_by_rebootstrap:

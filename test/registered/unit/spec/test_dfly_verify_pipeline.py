@@ -1,11 +1,16 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from sglang.srt.speculative import dfly_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dfly_utils import (
+    DFlyRequestState,
+    has_valid_dfly_pd_positions,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -37,6 +42,109 @@ class TestDFlyCacheCompatibility(CustomTestCase):
         sparse.use_fused_topk = False
         with self.assertRaisesRegex(ValueError, "physical KPool indices"):
             worker.init_attention_backends()
+
+
+class TestDFlyPDSeed(CustomTestCase):
+    def test_seed_follows_request_positions_across_different_allocators(self):
+        prefill_slots = torch.tensor([30, 31, 11, 12, 9], dtype=torch.int32)
+        prefill_topk = torch.tensor([[11, 30, -1], [9, 12, 31]], dtype=torch.int32)
+        hidden = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+        result = SimpleNamespace(
+            logits_output=SimpleNamespace(hidden_states=hidden.unsqueeze(0)),
+            next_token_ids=torch.tensor([6]),
+        )
+        prefill_worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+        prefill_worker._target_worker = SimpleNamespace(
+            forward_batch_generation=Mock(return_value=result)
+        )
+        prefill_worker._topk_capture = prefill_topk.unsqueeze(1)
+        prefill_batch = SimpleNamespace(
+            batch_size=lambda: 1,
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([5]),
+            seq_lens_cpu=torch.tensor([5]),
+            req_to_token_pool=SimpleNamespace(req_to_token=prefill_slots.unsqueeze(0)),
+        )
+        with patch.object(
+            dfly_worker_v2,
+            "get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="prefill"),
+        ):
+            prefill_worker._forward_prefill(prefill_batch, None)
+
+        positions = result.dfly_pd_seed.token_positions[0]
+        self.assertEqual(positions.tolist(), [2, 0, -1, 4, 3, 1])
+        self.assertTrue(
+            has_valid_dfly_pd_positions(positions, num_layers=2, width=3, seq_len=5)
+        )
+        self.assertFalse(
+            has_valid_dfly_pd_positions(positions, num_layers=2, width=3, seq_len=4)
+        )
+        self.assertFalse(
+            has_valid_dfly_pd_positions(
+                positions.masked_fill(torch.arange(6) < 3, -1),
+                num_layers=2,
+                width=3,
+                seq_len=5,
+            )
+        )
+
+        worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+        worker.device = torch.device("cpu")
+        worker.dfly_config = SimpleNamespace(num_layers=2, target_index_topk=3)
+        worker.state = DFlyRequestState(
+            pool_size=3,
+            hidden_size=2,
+            num_layers=2,
+            target_topk=3,
+            dtype=torch.bfloat16,
+            device=worker.device,
+        )
+        req = SimpleNamespace(
+            hidden_states_tensor=result.dfly_pd_seed.hidden[0],
+            output_dsa_topk_indices=positions,
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            req_pool_indices=torch.tensor([2]),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.tensor(
+                    [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [45, 46, 71, 72, 23]]
+                )
+            ),
+        )
+
+        worker.seed_disagg_decode(batch)
+
+        torch.testing.assert_close(worker.state.hidden[2], hidden)
+        self.assertEqual(worker.state.topk[:, 2].tolist(), [[71, 45, -1], [23, 72, 46]])
+        self.assertTrue((worker.state.topk[:, :2] == -1).all())
+        self.assertIsNone(req.hidden_states_tensor)
+        self.assertIsNone(req.output_dsa_topk_indices)
+
+    def test_prebuilt_batch_relays_the_first_bonus_token(self):
+        batch = SimpleNamespace(
+            enable_overlap=True,
+            req_pool_indices=torch.tensor([2]),
+            seq_lens=torch.tensor([5]),
+        )
+        future_map = Mock()
+        bonus_tokens = torch.tensor([6])
+        inputs = SpeculativeAlgorithm.DFLY.build_disagg_draft_input(
+            batch, bonus_tokens, future_map
+        )
+
+        self.assertIsInstance(inputs, DFlashDraftInputV2)
+        torch.testing.assert_close(inputs.bonus_tokens, bonus_tokens)
+        torch.testing.assert_close(inputs.new_seq_lens, batch.seq_lens)
+        future_map.publish.assert_called_once_with(
+            batch.req_pool_indices, batch.seq_lens
+        )
+        self.assertIs(future_map.stash.call_args.args[0], batch.req_pool_indices)
+        torch.testing.assert_close(
+            future_map.stash.call_args.args[1].bonus_tokens, bonus_tokens
+        )
 
 
 def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):

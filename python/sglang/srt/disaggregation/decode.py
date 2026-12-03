@@ -3493,6 +3493,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver = None
             return
 
+        if self.spec_algorithm.is_dfly():
+            from sglang.srt.speculative.dfly_utils import has_valid_dfly_pd_positions
+
+            config = self.scheduler.draft_worker.dfly_config
+            if _is_fake_transfer(decode_req.req):
+                output_hidden_states.zero_()
+                output_dsa_topk_indices.fill_(-1)
+            elif not has_valid_dfly_pd_positions(
+                output_dsa_topk_indices,
+                num_layers=config.num_layers,
+                width=config.target_index_topk,
+                seq_len=pre_alloc_fill_len(decode_req.req),
+            ):
+                prepare_abort(
+                    decode_req.req,
+                    "Invalid DFly2 prefill seed. Enable DFLY with the same draft "
+                    "checkpoint on prefill and decode.",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+
         self._commit_hicache_local_restore_to_req(decode_req)
 
         # Case 3: Success - commit the transfer
@@ -3566,7 +3589,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.mm_audio_tokens = cached_tokens[5].item()
         decode_req.req.mm_video_tokens = cached_tokens[6].item()
         decode_req.req.mm_token_counts_ready = True
-        if not self.spec_algorithm.is_none():
+        if self.spec_algorithm.is_dfly():
+            decode_req.req.hidden_states_tensor = output_hidden_states
+            decode_req.req.output_dsa_topk_indices = output_dsa_topk_indices
+        elif not self.spec_algorithm.is_none():
             decode_req.req.output_topk_p = output_topk_p
             decode_req.req.output_topk_index = output_topk_index
             decode_req.req.hidden_states_tensor = output_hidden_states
@@ -4283,6 +4309,8 @@ class SchedulerDisaggregationDecodeMixin:
             batch.seq_lens.record_stream(self.forward_stream)
         else:
             batch.process_prebuilt(self.future_map)
+        if self.spec_algorithm.is_dfly():
+            self.draft_worker.seed_disagg_decode(batch)
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)

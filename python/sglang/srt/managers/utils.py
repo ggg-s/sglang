@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         FpmTiming,
         ScheduledRequestMetrics,
     )
+    from sglang.srt.speculative.dfly_utils import DFlyPDSeed
     from sglang.srt.speculative.spec_info import SpecInput
 
 
@@ -176,6 +177,7 @@ class GenerationBatchResult:
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
+    dfly_pd_seed: Optional[DFlyPDSeed] = None
 
     # PP+spec: tail-drafted chain tokens (flat bs*num_draft_tokens, root =
     # bonus) for the NEXT verify round, relayed last stage -> all stages,
@@ -283,6 +285,7 @@ class GenerationBatchResult:
         )
         for holder in (
             sampling_mask_output,
+            self.dfly_pd_seed,
             self.routed_experts_output,
             self.indexer_topk_output,
             self.kv_weight_version_record,

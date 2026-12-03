@@ -486,8 +486,6 @@ def _handle_dfly(server_args: ServerArgs) -> None:
         raise ValueError("DFLY speculative decoding requires CUDA.")
     if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
         raise ValueError("DFLY does not support DP attention, PP or CP.")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("DFLY does not support PD disaggregation.")
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
     if cfg.speculative_draft_attention_backend is not None:

@@ -226,7 +226,7 @@ class SpeculativeAlgorithm(Enum):
             return build_dspark_disagg_draft_input(
                 batch, last_tokens_tensor, future_map
             )
-        if self.is_dflash():
+        if self.is_dflash() or self.is_dfly():
             from sglang.srt.speculative.dflash_disaggregation import (
                 build_dflash_disagg_draft_input,
             )
