@@ -1632,6 +1632,18 @@ class IndexerKPool(MultiPlatformOp):
             return None
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
 
+    def _capture_dfly_prefill_topk(
+        self, topk_indices: torch.Tensor, extend_seq_lens: torch.Tensor
+    ) -> None:
+        capture = self.dfly_topk_capture
+        if capture is None or topk_indices.shape[0] == 0:
+            return
+        last_rows = extend_seq_lens.cumsum(0, dtype=torch.long) - 1
+        selected = topk_indices.index_select(0, last_rows.clamp_min(0))
+        capture[: last_rows.numel()].copy_(
+            selected.masked_fill(extend_seq_lens[:, None] == 0, -1)
+        )
+
     def forward_cuda(
         self,
         x: torch.Tensor,
@@ -1667,23 +1679,19 @@ class IndexerKPool(MultiPlatformOp):
             bcg_kpool_indexer_prefill_with_output(
                 self, x, q_lora, positions, output, layer_id
             )
-        else:
-            output = self._forward_cuda_impl(
-                x,
-                q_lora,
-                positions,
-                forward_batch,
-                layer_id,
-                need_indices,
-            )
+            return output if return_indices else None
+
+        output = self._forward_cuda_impl(
+            x,
+            q_lora,
+            positions,
+            forward_batch,
+            layer_id,
+            need_indices,
+        )
         if capture is not None and output is not None and output.shape[0]:
             if forward_batch.forward_mode.is_extend_without_speculative():
-                lengths = forward_batch.extend_seq_lens
-                last_rows = lengths.cumsum(0, dtype=torch.long) - 1
-                selected = output.index_select(0, last_rows.clamp_min(0))
-                capture[: last_rows.numel()].copy_(
-                    selected.masked_fill(lengths[:, None] == 0, -1)
-                )
+                self._capture_dfly_prefill_topk(output, forward_batch.extend_seq_lens)
             elif forward_batch.forward_mode.is_target_verify():
                 capture[: output.shape[0]].copy_(output)
         return output if return_indices else None

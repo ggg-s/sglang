@@ -57,6 +57,9 @@ def _kpool_indexer_prefill_with_output(
     # The following captured attention segment reads this stable padded buffer.
     output[:num_logical].copy_(result[:num_logical])
     output[num_logical:].fill_(-1)
+    # Token buckets can replay with more requests than the captured batch.
+    # Export their last-token selections using the live request-axis lengths.
+    indexer._capture_dfly_prefill_topk(result, forward_batch.extend_seq_lens)
 
 
 bcg_kpool_indexer_prefill_with_output = eager_on_graph(True)(

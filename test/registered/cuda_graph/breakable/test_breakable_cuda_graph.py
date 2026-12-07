@@ -75,6 +75,62 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
                 graph.replay()
                 self.assertEqual(result.tolist(), [[3, 3]] * n + [[0, 0]] * (8 - n))
 
+    def test_dfly_topk_capture_uses_live_request_count(self):
+        """A token bucket captured for one request must seed every replay request."""
+        from sglang.srt.layers.attention.dsa import kpool_prefill_cuda_graph
+        from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        indexer = IndexerKPool.__new__(IndexerKPool)
+        torch.nn.Module.__init__(indexer)
+        indexer.index_topk = 2
+        indexer.index_kpool = 4
+        topk_width = indexer.index_topk + indexer.index_kpool - 1
+        indexer.dfly_topk_capture = torch.full(
+            (3, topk_width), -1, dtype=torch.int32, device=self.device
+        )
+        indexer._forward_cuda_impl = lambda x, **kwargs: x
+        topk_indices = torch.arange(
+            1, 1 + 8 * topk_width, dtype=torch.int32, device=self.device
+        ).view(8, topk_width)
+        output = torch.empty_like(topk_indices)
+        lengths = torch.tensor([8, 0, 0], device=self.device)
+        capture_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, extend_seq_lens=lengths[:1]
+        )
+        context = SimpleNamespace(forward_batch=capture_batch)
+        graph = self.BreakableCUDAGraph()
+        with (
+            patch.object(
+                kpool_prefill_cuda_graph,
+                "get_tc_piecewise_forward_context",
+                return_value=context,
+            ),
+            patch.object(
+                kpool_prefill_cuda_graph, "is_interleave_extend", return_value=False
+            ),
+        ):
+            with self.BreakableCUDAGraphCapture(
+                graph, stream=torch.cuda.Stream(self.device)
+            ):
+                output.copy_(
+                    indexer.forward_cuda(
+                        topk_indices + 0, topk_indices, topk_indices, capture_batch, 0
+                    )
+                )
+            lengths.copy_(torch.tensor([3, 2, 0], device=self.device))
+            context.forward_batch = SimpleNamespace(
+                extend_num_tokens=5,
+                extend_seq_lens=lengths[:2],
+                extend_seq_lens_cpu=[3, 2],
+            )
+            graph.replay()
+
+        torch.testing.assert_close(indexer.dfly_topk_capture[:2], topk_indices[[2, 4]])
+        self.assertEqual(indexer.dfly_topk_capture[2].tolist(), [-1] * topk_width)
+        torch.testing.assert_close(output[:5], topk_indices[:5])
+        self.assertEqual(output[5:].tolist(), [[-1] * topk_width] * 3)
+
     def test_no_break_capture_replay(self):
         """Capture and replay without any graph breaks should work like normal CUDA graph."""
         x = torch.zeros(4, device=self.device)
