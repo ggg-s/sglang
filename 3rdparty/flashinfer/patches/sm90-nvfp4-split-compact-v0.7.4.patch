@@ -1,0 +1,960 @@
+diff --git a/benchmarks/bench_megamoe_nvfp4_split_compact.py b/benchmarks/bench_megamoe_nvfp4_split_compact.py
+new file mode 100644
+index 0000000..678aa7f
+--- /dev/null
++++ b/benchmarks/bench_megamoe_nvfp4_split_compact.py
+@@ -0,0 +1,191 @@
++"""Compare Hopper NVFP4 split layouts for GLM-5.3-Flash EP4 shapes.
++
++Run on four idle NVLink-connected Hopper GPUs:
++    torchrun --standalone --nproc-per-node=4 \
++        benchmarks/bench_megamoe_nvfp4_split_compact.py
++"""
++
++import argparse
++import json
++import os
++
++import torch
++import torch.distributed as dist
++
++from flashinfer.megamoe import (
++    MegaMoESymmBuffer,
++    nvfp4_mega_moe,
++    transform_nvfp4_weights_for_mega_moe,
++)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--tokens", nargs="+", type=int, default=[1024, 4096, 8192])
++    parser.add_argument("--samples", type=int, default=20)
++    parser.add_argument("--repeats", type=int, default=5)
++    args = parser.parse_args()
++    if min(args.tokens) <= 0 or args.samples <= 0 or args.repeats <= 0:
++        parser.error("tokens, samples, and repeats must be positive")
++
++    rank = int(os.environ["LOCAL_RANK"])
++    torch.cuda.set_device(rank)
++    device = torch.device("cuda", rank)
++    if torch.cuda.get_device_capability(device)[0] != 9:
++        raise RuntimeError("SM90 GPU required")
++    dist.init_process_group("nccl")
++    try:
++        if dist.get_world_size() != 4:
++            raise RuntimeError("launch with four ranks")
++        benchmark(args, device)
++    finally:
++        dist.destroy_process_group()
++
++
++def benchmark(args, device):
++    rank = dist.get_rank()
++    capacity = max(args.tokens)
++    hidden, intermediate, num_experts, topk = 4096, 2048, 288, 8
++    local_experts = num_experts // dist.get_world_size()
++
++    # Independent expert weights on each rank. Identical input rows and routing
++    # on all ranks, matching the attention-TP configuration.
++    torch.manual_seed(1234 + rank)
++
++    def weights(n, k):
++        return (
++            torch.randint(256, (local_experts, n, k // 2), dtype=torch.uint8, device=device),
++            torch.randint(16, 49, (local_experts, n, k // 16), dtype=torch.uint8, device=device),
++        )
++
++    raw_l1 = weights(2 * intermediate, hidden)
++    raw_l2 = weights(hidden, intermediate)
++    gs1 = torch.full((local_experts,), 0.125, dtype=torch.float32, device=device)
++    gs2 = torch.full_like(gs1, 0.25)
++
++    torch.manual_seed(5678)
++    x = torch.randn((capacity, hidden), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
++    x_sf = torch.full((capacity, hidden // 128), 0.5, dtype=torch.float32, device=device)
++    base_route = torch.randint(num_experts, (capacity, 1), device=device)
++    offsets = torch.arange(topk, device=device) * 37
++    route = (base_route + offsets) % num_experts
++    probabilities = torch.rand((capacity, topk), dtype=torch.float32, device=device)
++    probabilities /= probabilities.sum(dim=1, keepdim=True)
++
++    workspace = MegaMoESymmBuffer(
++        dist.group.WORLD,
++        num_experts=num_experts,
++        num_max_tokens_per_rank=capacity,
++        num_topk=topk,
++        hidden=hidden,
++        intermediate_hidden=intermediate,
++    )
++    output = torch.empty((capacity, hidden), dtype=torch.bfloat16, device=device)
++    reference = {}
++    measurements = {}
++    resident = {}
++    allocated = {}
++
++    for compact in (False, True):
++        layout = "compact" if compact else "padded"
++        torch.cuda.synchronize()
++        before = torch.cuda.memory_allocated(device)
++        l1, l2 = transform_nvfp4_weights_for_mega_moe(raw_l1, raw_l2, compact=compact)
++        torch.cuda.synchronize()
++        allocated[layout] = torch.cuda.memory_allocated(device) - before
++        resident[layout] = l1.nbytes + l2.nbytes
++
++        for m in args.tokens:
++            workspace.stage(x[:m], x_sf[:m], route[:m], probabilities[:m])
++
++            def step():
++                nvfp4_mega_moe(
++                    output,
++                    l1,
++                    l2,
++                    workspace,
++                    num_tokens=m,
++                    l1_global_scales=gs1,
++                    l2_global_scales=gs2,
++                    kernel_family="split",
++                    compact_weights=compact,
++                )
++
++            # JIT compile and get an eager result before capturing the hot path.
++            step()
++            torch.cuda.synchronize()
++
++            def verify(result):
++                valid = bool(result.isfinite().all())
++                if m in reference:
++                    valid = valid and torch.equal(result.view(torch.int16), reference[m])
++                verdict = torch.tensor(int(valid), dtype=torch.int32, device=device)
++                dist.all_reduce(verdict, op=dist.ReduceOp.MIN)
++                if not verdict.item():
++                    raise AssertionError(f"non-finite output or bit mismatch at M={m}, {layout}")
++
++            verify(output[:m])
++            if not compact:
++                reference[m] = output[:m].view(torch.int16).clone()
++
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph):
++                step()
++            dist.barrier()
++            graph.replay()
++            torch.cuda.synchronize()
++            verify(output[:m])
++
++            times = []
++            for _ in range(args.samples):
++                start = torch.cuda.Event(enable_timing=True)
++                end = torch.cuda.Event(enable_timing=True)
++                start.record()
++                for _ in range(args.repeats):
++                    graph.replay()
++                end.record()
++                end.synchronize()
++                times.append(start.elapsed_time(end) / args.repeats)
++            samples = torch.tensor(times, dtype=torch.float32, device=device)
++            dist.all_reduce(samples, op=dist.ReduceOp.MAX)
++            p50 = samples.quantile(0.5).item()
++            measurements.setdefault(m, {})[layout] = {
++                "p50_ms": p50,
++                "p95_ms": samples.quantile(0.95).item(),
++                "tokens_per_sec_per_rank": m * 1000 / p50,
++            }
++            del graph
++        del l1, l2
++
++    expected_bytes = local_experts * (3 * hidden * intermediate) // 16
++    assert resident["padded"] - resident["compact"] == expected_bytes
++    per_rank = torch.tensor(
++        [allocated["padded"], allocated["compact"]], dtype=torch.int64, device=device
++    )
++    all_ranks = [torch.empty_like(per_rank) for _ in range(dist.get_world_size())]
++    dist.all_gather(all_ranks, per_rank)
++    if rank == 0:
++        print(
++            json.dumps(
++                {
++                    "gpu": torch.cuda.get_device_name(device),
++                    "ep": dist.get_world_size(),
++                    "weight_bytes_per_layer_rank": resident,
++                    "torch_allocated_bytes_per_layer_by_rank": [
++                        dict(zip(("padded", "compact"), counts.tolist()))
++                        for counts in all_ranks
++                    ],
++                    "saved_weight_bytes_per_layer_rank": expected_bytes,
++                    "projected_saved_weight_gib_per_rank_42_layers": expected_bytes * 42 / 2**30,
++                    "workspace_bytes_per_rank": workspace.buffer.nbytes,
++                    "bitwise_parity": "passed on all ranks in eager and CUDA graph replay",
++                    "cuda_graph_split_moe_by_tokens_per_rank": measurements,
++                },
++                indent=2,
++            ),
++            flush=True,
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/csrc/megamoe/megamoe_sm90_nvfp4_split.cu b/csrc/megamoe/megamoe_sm90_nvfp4_split.cu
+index 354b45f..c832b63 100644
+--- a/csrc/megamoe/megamoe_sm90_nvfp4_split.cu
++++ b/csrc/megamoe/megamoe_sm90_nvfp4_split.cu
+@@ -61,9 +61,20 @@ void sm90_nvfp4_mega_moe_split_launch(void* y, int* stats, int num_tokens,
+                        cfg::kBlockM, cfg::kHidden, cfg::kSwizzleActsMode);
+   const auto tm_l1_acts_sf = make_tma_sf_desc(l1_acts_sf, f32, cfg::kNumPaddedSFPoolTokens,
+                                               cfg::kHidden, cfg::kBlockM, 128);
+-  const auto tm_l1_weights = make_tma_2d_desc(
+-      l1_weights, u8, static_cast<int>(l1_weights_inner), kEPR * cfg::kIntermediateHidden * 2,
+-      cfg::kWeightStoragePerKBlock, cfg::kBlockN, static_cast<int>(l1_weights_stride), 0);
++  using WeightTile = nvfp4::SplitWeightTile<cfg::kCompactWeights>;
++  const auto make_weight_desc = [&](void* weights, int inner, int stride, int n, int k) {
++    if constexpr (cfg::kCompactWeights) {
++      const int tiles = kEPR * (n / cfg::kBlockN) * (k / cfg::kBlockK);
++      return make_tma_2d_desc(weights, u8, WeightTile::kTmaInner, tiles * WeightTile::kTmaOuter,
++                              WeightTile::kTmaInner, WeightTile::kTmaOuter, WeightTile::kTmaInner,
++                              0);
++    } else {
++      return make_tma_2d_desc(weights, u8, inner, kEPR * n, WeightTile::kTmaInner,
++                              WeightTile::kTmaOuter, stride, 0);
++    }
++  };
++  const auto tm_l1_weights = make_weight_desc(l1_weights, l1_weights_inner, l1_weights_stride,
++                                              cfg::kIntermediateHidden * 2, cfg::kHidden);
+   // The two M warpgroups each store a 64x64 post-SwiGLU tile, so the L1 output
+   // box is 64x64 -- not (BLOCK_N/2, BLOCK_M).
+   constexpr int kL1OutputStoreBlockM = 64, kL1OutputStoreBlockN = 64;
+@@ -75,9 +86,8 @@ void sm90_nvfp4_mega_moe_split_launch(void* y, int* stats, int num_tokens,
+                        cfg::kBlockM, cfg::kIntermediateHidden, cfg::kSwizzleActsMode);
+   const auto tm_l2_acts_sf = make_tma_sf_desc(l2_acts_sf, f32, cfg::kNumPaddedSFPoolTokens,
+                                               cfg::kIntermediateHidden, cfg::kBlockM, 128);
+-  const auto tm_l2_weights = make_tma_2d_desc(l2_weights, u8, static_cast<int>(l2_weights_inner),
+-                                              kEPR * cfg::kHidden, cfg::kWeightStoragePerKBlock,
+-                                              cfg::kBlockN, static_cast<int>(l2_weights_stride), 0);
++  const auto tm_l2_weights = make_weight_desc(l2_weights, l2_weights_inner, l2_weights_stride,
++                                              cfg::kHidden, cfg::kIntermediateHidden);
+
+   const layout::SymBuffer<cfg::kNumRanks> sym_buffer(sym_buffer_ptrs,
+                                                      static_cast<uint32_t>(rank_idx));
+diff --git a/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja b/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
+index d0cd005..3799799 100644
+--- a/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
++++ b/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
+@@ -38,7 +38,7 @@ constexpr uint32_t kL2SmemSize  = {{ l2_smem_size }};
+ constexpr uint32_t kBlockM = 128;
+ constexpr uint32_t kBlockN = 128;
+ constexpr uint32_t kBlockK = 128;
+-constexpr uint32_t kWeightStoragePerKBlock = 80;
++constexpr bool kCompactWeights = {{ 'true' if compact_weights else 'false' }};
+ constexpr uint32_t kSwizzleActsMode = 128;
+ constexpr uint32_t kL1ClusterSize = 2, kL2ClusterSize = 1;
+ constexpr uint32_t kL1NumThreads = 128 + 128 + 256;
+@@ -49,11 +49,12 @@ constexpr auto kL1Kernel = &sm90_nvfp4_mega_moe_split_l1_impl<
+     kNumExpertsPerWave, kNumMaxPoolTokens, kNumPaddedSFPoolTokens, kL1NumStages,
+     kNumSMs, kNumRanks, kActivationClamp, kFastMath,
+     /* kL2ArrivalCounterRequested */ {{ 'true' if l2_arrival_counter else 'false' }},
+-    /* kDispatchDequantRequested   */ {{ 'true' if dispatch_dequant else 'false' }}>;
++    /* kDispatchDequantRequested   */ {{ 'true' if dispatch_dequant else 'false' }},
++    kCompactWeights>;
+
+ constexpr auto kL2Kernel = &sm90_nvfp4_mega_moe_split_l2_impl<
+     kNumMaxTokensPerRank, kHidden, kIntermediateHidden, kNumExperts, kNumTopk,
+     kNumExpertsPerWave, kNumMaxPoolTokens, kNumPaddedSFPoolTokens, kL2NumStages,
+-    kNumSMs, kNumRanks, kActivationClamp, kFastMath>;
++    kNumSMs, kNumRanks, kActivationClamp, kFastMath, kCompactWeights>;
+
+ }  // namespace flashinfer::megamoe::config
+diff --git a/flashinfer/jit/megamoe.py b/flashinfer/jit/megamoe.py
+index ce03236..cd41f3f 100644
+--- a/flashinfer/jit/megamoe.py
++++ b/flashinfer/jit/megamoe.py
+@@ -217,6 +217,7 @@ def get_megamoe_sm90_nvfp4_split_uri(
+     intermediate_hidden,
+     activation_clamp,
+     fast_math,
++    compact_weights=False,
+ ) -> str:
+     return (
+         "megamoe_sm90_nvfp4_split_"
+@@ -235,6 +236,7 @@ def get_megamoe_sm90_nvfp4_split_uri(
+         + ("_l2ac" if plan.l2_arrival_counter else "")
+         + f"_clamp{activation_clamp:g}"
+         + ("_fm" if fast_math else "")
++        + ("_compact_weights" if compact_weights else "")
+     )
+
+
+@@ -249,6 +251,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+     intermediate_hidden,
+     activation_clamp,
+     fast_math,
++    compact_weights=False,
+ ) -> JitSpec:
+     uri = get_megamoe_sm90_nvfp4_split_uri(
+         plan,
+@@ -261,6 +264,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+         intermediate_hidden,
+         activation_clamp,
+         fast_math,
++        compact_weights,
+     )
+     # Split kFastMath selects source intrinsics; retain denormals in this family.
+     return _gen_fp4_module(
+@@ -286,6 +290,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+             l2_arrival_counter=plan.l2_arrival_counter,
+             activation_clamp=activation_clamp,
+             fast_math=fast_math,
++            compact_weights=compact_weights,
+         ),
+         False,
+     )
+diff --git a/flashinfer/megamoe/__init__.py b/flashinfer/megamoe/__init__.py
+index 7a91a56..884e687 100644
+--- a/flashinfer/megamoe/__init__.py
++++ b/flashinfer/megamoe/__init__.py
+@@ -41,6 +41,7 @@ from .heuristics import (
+ )
+ from .weights import (
+     MXFP4_TILE_BYTES,
++    NVFP4_TILE_BYTES,
+     transform_mxfp4_weights_for_mega_moe,
+     transform_nvfp4_weights_for_mega_moe,
+ )
+@@ -65,7 +66,7 @@ def _get_jit_module(factory, *args):
+     return factory(*args).build_and_load()
+
+
+-def _jit_args(factory, plan, b):
++def _jit_args(factory, plan, b, *, compact_weights=False):
+     args = (plan, b.num_sms)
+     # Keep the trailing fused rank argument compatible with existing JIT callers.
+     if factory is not gen_megamoe_sm90_nvfp4_module:
+@@ -81,11 +82,17 @@ def _jit_args(factory, plan, b):
+     )
+     if factory is gen_megamoe_sm90_nvfp4_module:
+         args += (b.group.size(),)
++    if compact_weights:
++        args += (True,)
+     return args
+
+
+-def _run_kernel(factory, entry, plan, y, w1, w2, b, m, stats, gs1, gs2):
+-    module = _get_jit_module(factory, *_jit_args(factory, plan, b))
++def _run_kernel(
++    factory, entry, plan, y, w1, w2, b, m, stats, gs1, gs2, *, compact_weights=False
++):
++    module = _get_jit_module(
++        factory, *_jit_args(factory, plan, b, compact_weights=compact_weights)
++    )
+     getattr(module, entry)(
+         y,
+         b.buffer,
+@@ -298,7 +305,11 @@ class MegaMoESymmBuffer:
+         self.num_staged_tokens = int(num_tokens)
+
+     def prewarm(
+-        self, kernel_family: str = "auto", family_threshold: Optional[int] = None
++        self,
++        kernel_family: str = "auto",
++        family_threshold: Optional[int] = None,
++        *,
++        compact_weights: bool = False,
+     ) -> int:
+         """Build every NVFP4 module :func:`nvfp4_mega_moe` can select up to capacity.
+
+@@ -313,6 +324,8 @@ class MegaMoESymmBuffer:
+             :func:`nvfp4_mega_moe`.
+         family_threshold : int, optional
+             Auto-selection threshold; defaults to ``FAMILY_THRESHOLD``.
++        compact_weights : bool, optional
++            Prewarm the compact NVFP4 variant. Requires kernel_family="split".
+
+         Returns
+         -------
+@@ -323,6 +336,8 @@ class MegaMoESymmBuffer:
+             raise ValueError(
+                 f"kernel_family must be 'auto', 'fused' or 'split', got {kernel_family!r}"
+             )
++        if compact_weights and kernel_family != "split":
++            raise ValueError('compact NVFP4 weights require kernel_family="split"')
+         threshold = FAMILY_THRESHOLD if family_threshold is None else family_threshold
+         geometry = (
+             self.num_sms,
+@@ -346,7 +361,8 @@ class MegaMoESymmBuffer:
+             else:
+                 factory = gen_megamoe_sm90_nvfp4_split_module
+                 plan = select_split_plan(*geometry, m)
+-            jobs.setdefault((factory, _jit_args(factory, plan, self)), m)
++            args = _jit_args(factory, plan, self, compact_weights=compact_weights)
++            jobs.setdefault((factory, args), m)
+         keys = sorted(jobs, key=jobs.__getitem__)
+         rank, ranks = self.group.rank(), self.group.size()
+         for factory, args in keys[rank::ranks]:
+@@ -377,6 +393,8 @@ def nvfp4_mega_moe(
+     force_no_clean_barrier: Optional[bool] = None,
+     kernel_family: str = "auto",
+     family_threshold: int = 256,
++    *,
++    compact_weights: bool = False,
+ ) -> torch.Tensor:
+     """Run NVFP4 MegaMoE using the fused or split family.
+
+@@ -410,6 +428,9 @@ def nvfp4_mega_moe(
+         ``family_threshold`` tokens per rank, then split.
+     family_threshold : int
+         Token threshold used by auto selection. Defaults to 256.
++    compact_weights : bool, optional
++        Read chunk-major weights produced with compact=True. Requires
++        kernel_family="split".
+
+     Returns
+     -------
+@@ -421,6 +442,8 @@ def nvfp4_mega_moe(
+     All tensors must be contiguous and on the buffer's CUDA device. NVFP4
+     supports four or eight ranks, which must call matching families in matching order.
+     """
++    if compact_weights and kernel_family != "split":
++        raise ValueError('compact NVFP4 weights require kernel_family="split"')
+     b = symm_buffer
+     m = int(num_tokens if num_tokens is not None else y.shape[0])
+     _validate_call(
+@@ -429,7 +452,7 @@ def nvfp4_mega_moe(
+         l2_weights,
+         b,
+         m,
+-        "nvfp4",
++        "nvfp4_compact" if compact_weights else "nvfp4",
+         cumulative_local_expert_recv_stats,
+         l1_global_scales,
+         l2_global_scales,
+@@ -453,6 +476,7 @@ def nvfp4_mega_moe(
+             cumulative_local_expert_recv_stats,
+             l1_global_scales,
+             l2_global_scales,
++            compact_weights=compact_weights,
+         )
+
+     plan = select_fused_plan(
+@@ -494,14 +518,9 @@ def _validate_call(y, w1, w2, b, m, weight_format, stats, gs1, gs2):
+             (epr, b.hidden, b.intermediate_hidden // 128 * 80),
+         )
+     else:
+-        shapes = (
+-            (
+-                epr,
+-                b.intermediate_hidden * 2 // 128 * (b.hidden // 128),
+-                MXFP4_TILE_BYTES,
+-            ),
+-            (epr, b.hidden // 128 * (b.intermediate_hidden // 128), MXFP4_TILE_BYTES),
+-        )
++        tile_bytes = NVFP4_TILE_BYTES if weight_format == "nvfp4_compact" else MXFP4_TILE_BYTES
++        l2_tiles = (b.hidden // 128) * (b.intermediate_hidden // 128)
++        shapes = ((epr, 2 * l2_tiles, tile_bytes), (epr, l2_tiles, tile_bytes))
+     if (
+         y.ndim != 2
+         or y.shape[0] < m
+@@ -699,7 +718,7 @@ def select_split_plan(
+     )
+
+
+-def _run_split(y, l1_weights, l2_weights, b, m, stats, gs1, gs2):
++def _run_split(y, l1_weights, l2_weights, b, m, stats, gs1, gs2, *, compact_weights=False):
+     plan = select_split_plan(
+         b.num_sms,
+         b.group.size(),
+@@ -722,4 +741,5 @@ def _run_split(y, l1_weights, l2_weights, b, m, stats, gs1, gs2):
+         stats,
+         gs1,
+         gs2,
++        compact_weights=compact_weights,
+     )
+diff --git a/flashinfer/megamoe/weights.py b/flashinfer/megamoe/weights.py
+index b368a72..75d5596 100644
+--- a/flashinfer/megamoe/weights.py
++++ b/flashinfer/megamoe/weights.py
+@@ -28,6 +28,7 @@ import torch
+
+ MXFP4_TILE_ROWS = 128
+ MXFP4_TILE_BYTES = MXFP4_TILE_ROWS * 68
++NVFP4_TILE_BYTES = MXFP4_TILE_ROWS * 72
+
+
+ def _interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
+@@ -76,13 +77,14 @@ def _transform_one(weights, group_size, interleave, decode_tiles):
+     rows = _braid_signs(rows)
+     if not decode_tiles:
+         return rows.reshape(e, n, k // 128 * 80).contiguous()
+-    # Chunk-major N128 tiles omit 12 padding bytes per row and keep each
+-    # decoder's 16-byte loads aligned. Tile index = n_tile * k_blocks + k.
++    # Chunk-major N128 tiles omit per-row padding and keep 16-byte loads
++    # aligned. Tile index = n_tile * k_blocks + k.
+     nt, kb = n // MXFP4_TILE_ROWS, k // 128
+     tiled = rows.reshape(e, nt, MXFP4_TILE_ROWS, kb, 80).permute(0, 1, 3, 2, 4)
+     fp4 = tiled[..., :64].reshape(e, nt, kb, MXFP4_TILE_ROWS, 4, 16)
+     fp4 = fp4.permute(0, 1, 2, 4, 3, 5).reshape(e, nt * kb, MXFP4_TILE_ROWS * 64)
+-    sf = tiled[..., 64:68].reshape(e, nt * kb, MXFP4_TILE_ROWS * 4)
++    scale_bytes = 128 // group_size
++    sf = tiled[..., 64 : 64 + scale_bytes].reshape(e, nt * kb, MXFP4_TILE_ROWS * scale_bytes)
+     return torch.cat((fp4, sf), dim=-1).contiguous()
+
+
+@@ -104,6 +106,8 @@ def _transform(l1_weights, l2_weights, group_size, decode_tiles):
+ def transform_nvfp4_weights_for_mega_moe(
+     l1_weights: Tuple[torch.Tensor, torch.Tensor],
+     l2_weights: Tuple[torch.Tensor, torch.Tensor],
++    *,
++    compact: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """Return braided NVFP4 weights for both fused and split SM90 kernels.
+
+@@ -118,13 +122,17 @@ def transform_nvfp4_weights_for_mega_moe(
+         in Marlin byte order and raw UINT8 E4M3 scale bytes per 16 values with
+         ``6 * scale <= 448``.
+
++    compact : bool, optional
++        Store N128/K128 chunk-major tiles with no per-row padding. Use with
++        kernel_family="split" and compact_weights=True. Defaults to False.
++
+     Returns
+     -------
+     tuple[torch.Tensor, torch.Tensor]
+         Contiguous L1 and L2 weight tensors in the kernel's packed layout,
+         on the input device. Weight preparation runs before graph capture.
+     """
+-    return _transform(l1_weights, l2_weights, 16, False)
++    return _transform(l1_weights, l2_weights, 16, compact)
+
+
+ def transform_mxfp4_weights_for_mega_moe(
+diff --git a/include/flashinfer/megamoe/nvfp4_split_weight_layout.cuh b/include/flashinfer/megamoe/nvfp4_split_weight_layout.cuh
+new file mode 100644
+index 0000000..eead1ea
+--- /dev/null
++++ b/include/flashinfer/megamoe/nvfp4_split_weight_layout.cuh
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include <cstdint>
++
++namespace flashinfer::megamoe::nvfp4 {
++
++// An N128/K128 compact tile has four planes of 128 aligned 16-byte
++// FP4 chunks, then 128 rows of eight E4M3 scales. TMA sees the same
++// contiguous 9 KiB as a 128-byte-wide rectangle of 72 rows.
++template <bool kCompact>
++struct SplitWeightTile {
++  static constexpr uint32_t kRows = 128;
++  static constexpr uint32_t kBytesPerRow = kCompact ? 72 : 80;
++  static constexpr uint32_t kBytes = kRows * kBytesPerRow;
++  static constexpr uint32_t kTmaInner = kCompact ? kRows : kBytesPerRow;
++  static constexpr uint32_t kTmaOuter = kCompact ? kBytesPerRow : kRows;
++
++  struct Coords {
++    uint32_t inner;
++    uint32_t outer;
++  };
++
++  __host__ __device__ static constexpr Coords coords(uint32_t expert, uint32_t n_tiles,
++                                                     uint32_t k_tiles, uint32_t n_tile,
++                                                     uint32_t k_tile) {
++    const uint32_t global_n_tile = expert * n_tiles + n_tile;
++    if constexpr (kCompact) {
++      return {0, (global_n_tile * k_tiles + k_tile) * kTmaOuter};
++    } else {
++      return {k_tile * kBytesPerRow, global_n_tile * kRows};
++    }
++  }
++
++  __host__ __device__ static constexpr uint32_t fp4_offset(uint32_t row, uint32_t chunk) {
++    if constexpr (kCompact) {
++      return (chunk * kRows + row) * 16;
++    } else {
++      return row * kBytesPerRow + chunk * 16;
++    }
++  }
++
++  __host__ __device__ static constexpr uint32_t scale_offset(uint32_t row) {
++    if constexpr (kCompact) {
++      return kRows * 64 + row * 8;
++    } else {
++      return row * kBytesPerRow + 64;
++    }
++  }
++};
++
++}  // namespace flashinfer::megamoe::nvfp4
+diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
+index 4287840..860a376 100644
+--- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
++++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
+@@ -54,7 +54,8 @@ template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediat
+           uint32_t kNumExperts, uint32_t kNumTopk, uint32_t kNumExpertsPerWave,
+           uint32_t kNumMaxPoolTokens, uint32_t kNumPaddedSFPoolTokens, uint32_t kNumStages,
+           uint32_t kNumSMs, uint32_t kNumRanks, float kActivationClamp, bool kFastMath,
+-          bool kL2ArrivalCounterRequested = false, bool kDispatchDequantRequested = false>
++          bool kL2ArrivalCounterRequested = false, bool kDispatchDequantRequested = false,
++          bool kCompactWeights = false>
+ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_nvfp4_mega_moe_split_l1_impl(
+     int* cumulative_local_expert_recv_stats, const uint32_t num_tokens,
+     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
+@@ -86,7 +87,8 @@ CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_nvfp4_mega_moe_split_l1_impl(
+ template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediateHidden,
+           uint32_t kNumExperts, uint32_t kNumTopk, uint32_t kNumExpertsPerWave,
+           uint32_t kNumMaxPoolTokens, uint32_t kNumPaddedSFPoolTokens, uint32_t kNumStages,
+-          uint32_t kNumSMs, uint32_t kNumRanks, float kActivationClamp, bool kFastMath>
++          uint32_t kNumSMs, uint32_t kNumRanks, float kActivationClamp, bool kFastMath,
++          bool kCompactWeights = false>
+ CUTLASS_GLOBAL __launch_bounds__(384, 1) void sm90_nvfp4_mega_moe_split_l2_impl(
+     void* y, int* cumulative_local_expert_recv_stats, const uint32_t num_tokens,
+     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
+diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_mode2_dequant.cuh b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_mode2_dequant.cuh
+index c5bcc6d..b5af640 100644
+--- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_mode2_dequant.cuh
++++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_mode2_dequant.cuh
+@@ -3,6 +3,7 @@
+ #include <cutlass/arch/barrier.h>
+
+ #include <flashinfer/megamoe/nvfp4_dequant.cuh>
++#include <flashinfer/megamoe/nvfp4_split_weight_layout.cuh>
+
+ namespace flashinfer::megamoe::nvfp4 {
+
+@@ -238,10 +239,13 @@ __device__ __forceinline__ void dequant_smem_b_inplace_two_rows_mode2_lop3(
+                 "post-publish LUT scheduling requires mode-4 mbarriers");
+   const uint32_t row0 = tid;
+   const uint32_t row1 = tid + kNumDequantThreads;
+-  const uint8_t* __restrict__ row_ptr0 = smem_b + row0 * kFusedRowBytes;
+-  const uint8_t* __restrict__ row_ptr1 = smem_b + row1 * kFusedRowBytes;
+-  const uint2 scale_words0 = *reinterpret_cast<const uint2*>(row_ptr0 + 64);
+-  const uint2 scale_words1 = *reinterpret_cast<const uint2*>(row_ptr1 + 64);
++  using WeightTile =
++      SplitWeightTile<kFusedRowBytes == SplitWeightTile<true>::kBytesPerRow>;
++  static_assert(kFusedRowBytes == WeightTile::kBytesPerRow);
++  const uint2 scale_words0 =
++      *reinterpret_cast<const uint2*>(smem_b + WeightTile::scale_offset(row0));
++  const uint2 scale_words1 =
++      *reinterpret_cast<const uint2*>(smem_b + WeightTile::scale_offset(row1));
+   const uint32_t scale00 = scale_words0.x & 0x7fu;
+   const uint32_t scale10 = scale_words1.x & 0x7fu;
+   const uint32_t scale01 = (scale_words0.x >> 8) & 0x7fu;
+@@ -250,17 +254,16 @@ __device__ __forceinline__ void dequant_smem_b_inplace_two_rows_mode2_lop3(
+   const uint2 lut10 = load_nvfp4_lut(lut_smem, scale10);
+   const uint2 lut01 = load_nvfp4_lut(lut_smem, scale01);
+   const uint2 lut11 = load_nvfp4_lut(lut_smem, scale11);
+-  const uint4* __restrict__ fp4_src0 = reinterpret_cast<const uint4*>(row_ptr0);
+-  const uint4* __restrict__ fp4_src1 = reinterpret_cast<const uint4*>(row_ptr1);
+   uint4 fp4_quads0[4];
+   uint4 fp4_quads1[4];
+ #pragma unroll
+   for (int i = 0; i < 4; ++i) {
+-    fp4_quads0[i] = fp4_src0[i];
+-    fp4_quads1[i] = fp4_src1[i];
++    fp4_quads0[i] = *reinterpret_cast<const uint4*>(smem_b + WeightTile::fp4_offset(row0, i));
++    fp4_quads1[i] = *reinterpret_cast<const uint4*>(smem_b + WeightTile::fp4_offset(row1, i));
+   }
+-
+-  asm volatile("bar.sync %0, %1;" : : "n"(kBarIdx), "n"(kNumDequantThreads));
++  // Every lane must finish loading the packed source before any lane
++  // overwrites it with the expanded FP8 tile.
++  asm volatile("bar.sync %0, %1;" : : "n"(kBarIdx), "n"(kNumDequantThreads) : "memory");
+
+   uint8_t* __restrict__ fp8_dst0 = smem_b + row0 * 128;
+   uint8_t* __restrict__ fp8_dst1 = smem_b + row1 * 128;
+diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
+index 244cf53..1249299 100644
+--- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
++++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
+@@ -153,18 +153,12 @@ constexpr uint32_t SMEM_SEND_BUFFER_SIZE = math::constexpr_align(
+ constexpr uint32_t SMEM_NVFP4_LUT_SIZE =
+     math::constexpr_align<uint32_t>(128u * sizeof(uint2), kSharedMemoryAlignment);
+ constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
+-constexpr uint32_t B_LOAD_BYTES_PER_ROW = 80u;
+-constexpr uint32_t SMEM_B_LOAD_SIZE_PER_STAGE = LOAD_BLOCK_N * B_LOAD_BYTES_PER_ROW;
++using WeightTile = flashinfer::megamoe::nvfp4::SplitWeightTile<kCompactWeights>;
++FI_MEGAMOE_STATIC_ASSERT(LOAD_BLOCK_N == WeightTile::kRows, "expected one weight tile per stage");
++constexpr uint32_t SMEM_B_LOAD_SIZE_PER_STAGE = WeightTile::kBytes;
+ // Under RS-swapAB nothing ever expands the packed rows to FP8 in SMEM, so
+-// each B stage shrinks to the 80-byte packed rows (10240 B, still a
+-// multiple of the 1024 B shared-memory alignment, so the SFA/barrier
+-// bases keep their alignment). This is safe for TMA: the B tensormap box
+-// is 80 B x 128 rows with no swizzle, written contiguously at the stage
+-// base; the 80-byte row stride lives in the tensormap, not in the stage
+-// stride. NOTE: the host smem-size heuristics are deliberately unchanged;
+-// the RS device layout uses less shared memory than the host allocates,
+-// which always fits and keeps num_stages/config selection identical
+-// between the two arms.
++// each B stage only needs the packed tile. The host still budgets the
++// expanded stage, keeping plan selection the same for both layouts.
+ constexpr uint32_t SMEM_B_SIZE_PER_STAGE =
+     kRSSwapAB ? SMEM_B_LOAD_SIZE_PER_STAGE : LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
+ // Keep a two-slot SFA stage allocation so the six-stage ring retains its
+@@ -340,25 +334,25 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
+       const uint32_t dequant_tid = non_epilogue_thread_idx - 64u;
+       if constexpr (kDequantHalfStream == 0) {
+         flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-            64u, kAlternateDequantBarrierIdx, true>(reinterpret_cast<uint8_t*>(smem_b[s]),
+-                                                    dequant_tid, smem_nvfp4_lut);
++            64u, kAlternateDequantBarrierIdx, true, WeightTile::kBytesPerRow>(
++            reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut);
+         if (dequant_tid == 0) dequant_barriers[s]->arrive();
+       } else if constexpr (kDequantHalfStream == 1) {
+         flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-            64u, kAlternateDequantBarrierIdx>(reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid,
+-                                              smem_nvfp4_lut);
++            64u, kAlternateDequantBarrierIdx, false, WeightTile::kBytesPerRow>(
++            reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut);
+         cutlass::arch::fence_view_async_shared();
+         ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyOdd0);
+         ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyOdd1);
+       } else if constexpr (kDequantHalfStream >= 4) {
+         flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-            64u, kAlternateDequantBarrierIdx, false, 80u, false, true, kDequantHalfStream == 5,
+-            kDequantHalfStream == 6>(reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid,
+-                                     smem_nvfp4_lut, 0u, 0u, 0u, dequant_barriers[s],
+-                                     dequant_half1_barriers[s]);
++            64u, kAlternateDequantBarrierIdx, false, WeightTile::kBytesPerRow, false, true,
++            kDequantHalfStream == 5, kDequantHalfStream == 6>(
++            reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut, 0u, 0u, 0u,
++            dequant_barriers[s], dequant_half1_barriers[s]);
+       } else {
+         flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-            64u, kAlternateDequantBarrierIdx, false, 80u, true>(
++            64u, kAlternateDequantBarrierIdx, false, WeightTile::kBytesPerRow, true>(
+             reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut,
+             kDequantHalfReadyOdd0, kDequantHalfReadyOdd1, kDequantHalfReadyThreads);
+       }
+@@ -367,28 +361,28 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
+     full_barriers[s]->wait(p);
+     const uint32_t dequant_tid = non_epilogue_thread_idx - 64u;
+     if constexpr (kDequantHalfStream == 0) {
+-      flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<64u,
+-                                                                             kDequantBarrierIdx>(
++      flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
++          64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow>(
+           reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut);
+       cutlass::arch::fence_view_async_shared();
+       ptx::sync_aligned(64, kDequantBarrierIdx);
+       if (dequant_tid == 0) dequant_barriers[s]->arrive();
+     } else if constexpr (kDequantHalfStream == 1) {
+-      flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<64u,
+-                                                                             kDequantBarrierIdx>(
++      flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
++          64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow>(
+           reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut);
+       cutlass::arch::fence_view_async_shared();
+       ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyEven0);
+       ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyEven1);
+     } else if constexpr (kDequantHalfStream >= 4) {
+       flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-          64u, kDequantBarrierIdx, false, 80u, false, true, kDequantHalfStream == 5,
+-          kDequantHalfStream == 6>(reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid,
+-                                   smem_nvfp4_lut, 0u, 0u, 0u, dequant_barriers[s],
+-                                   dequant_half1_barriers[s]);
++          64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow, false, true,
++          kDequantHalfStream == 5, kDequantHalfStream == 6>(
++          reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut, 0u, 0u, 0u,
++          dequant_barriers[s], dequant_half1_barriers[s]);
+     } else {
+       flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-          64u, kDequantBarrierIdx, false, 80u, true>(
++          64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow, true>(
+           reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut,
+           kDequantHalfReadyEven0, kDequantHalfReadyEven1, kDequantHalfReadyThreads);
+     }
+@@ -616,25 +610,25 @@ if (warp_idx < kNumDispatchWarps) {
+           full_barriers[stage_idx]->wait(phase);
+           if constexpr (kDequantHalfStream == 0) {
+             flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-                64u, kDequantBarrierIdx, true>(reinterpret_cast<uint8_t*>(smem_b[stage_idx]),
+-                                               dequant_tid, smem_nvfp4_lut);
++                64u, kDequantBarrierIdx, true, WeightTile::kBytesPerRow>(
++                reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid, smem_nvfp4_lut);
+             if (dequant_tid == 0) dequant_barriers[stage_idx]->arrive();
+           } else if constexpr (kDequantHalfStream == 1) {
+             flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-                64u, kDequantBarrierIdx>(reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid,
+-                                         smem_nvfp4_lut);
++                64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow>(
++                reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid, smem_nvfp4_lut);
+             cutlass::arch::fence_view_async_shared();
+             ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyEven0);
+             ptx::sync_unaligned(kDequantHalfReadyThreads, kDequantHalfReadyEven1);
+           } else if constexpr (kDequantHalfStream >= 4) {
+             flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-                64u, kDequantBarrierIdx, false, 80u, false, true, kDequantHalfStream == 5,
+-                kDequantHalfStream == 6>(reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid,
+-                                         smem_nvfp4_lut, 0u, 0u, 0u, dequant_barriers[stage_idx],
+-                                         dequant_half1_barriers[stage_idx]);
++                64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow, false, true,
++                kDequantHalfStream == 5, kDequantHalfStream == 6>(
++                reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid, smem_nvfp4_lut, 0u, 0u,
++                0u, dequant_barriers[stage_idx], dequant_half1_barriers[stage_idx]);
+           } else {
+             flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
+-                64u, kDequantBarrierIdx, false, 80u, true>(
++                64u, kDequantBarrierIdx, false, WeightTile::kBytesPerRow, true>(
+                 reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid, smem_nvfp4_lut,
+                 kDequantHalfReadyEven0, kDequantHalfReadyEven1, kDequantHalfReadyThreads);
+           }
+@@ -714,15 +708,14 @@ if (warp_idx < kNumDispatchWarps) {
+     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+       empty_barriers[stage_idx]->wait(phase ^ 1);
+
+-      const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
+-      // NVFP4 fused B+scale layout stores 64B packed FP4 + 16B
+-      // UE4M3 scale per BK128 row.
+-      const uint32_t k_idx = k_block_idx * B_LOAD_BYTES_PER_ROW;
++      const auto weight_coords = WeightTile::coords(local_expert_idx, shape_n / BLOCK_N,
++                                                    num_k_blocks, n_block_idx, k_block_idx);
+       if (cute::elect_one_sync()) {
+         // The peer owns the adjacent N block, therefore B must be
+         // loaded independently rather than multicast.
+-        tma::copy<B_LOAD_BYTES_PER_ROW, LOAD_BLOCK_N, 0, b_dtype_t>(
+-            tensor_map_b_ptr, full_barriers[stage_idx], smem_b[stage_idx], k_idx, n_idx, 1);
++        tma::copy<WeightTile::kTmaInner, WeightTile::kTmaOuter, 0, b_dtype_t>(
++            tensor_map_b_ptr, full_barriers[stage_idx], smem_b[stage_idx], weight_coords.inner,
++            weight_coords.outer, 1);
+         full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_B_LOAD_SIZE_PER_STAGE);
+       }
+       __syncwarp();
+@@ -1010,23 +1003,25 @@ if (warp_idx < kNumDispatchWarps) {
+
+         const auto* packed_base = reinterpret_cast<const uint8_t*>(smem_b[stage_idx]);
+ #if FI_MEGAMOE_NVFP4_L1_RS_DEBUG_DECODE
+-        const auto* prow_r0 = packed_base + frag_row0 * B_LOAD_BYTES_PER_ROW;
+-        const auto* prow_r8 = prow_r0 + 8 * B_LOAD_BYTES_PER_ROW;
+-        const uint2 scale_words_r0 = *reinterpret_cast<const uint2*>(prow_r0 + 64);
+-        const uint2 scale_words_r8 = *reinterpret_cast<const uint2*>(prow_r8 + 64);
++        const uint2 scale_words_r0 =
++            *reinterpret_cast<const uint2*>(packed_base + WeightTile::scale_offset(frag_row0));
++        const uint2 scale_words_r8 =
++            *reinterpret_cast<const uint2*>(packed_base + WeightTile::scale_offset(frag_row0 + 8));
+ #else
+-        const auto* prow = packed_base + decode_row * B_LOAD_BYTES_PER_ROW;
+-        const uint2 scale_words = *reinterpret_cast<const uint2*>(prow + 64);
++        const uint2 scale_words =
++            *reinterpret_cast<const uint2*>(packed_base + WeightTile::scale_offset(decode_row));
+ #endif
+
+         // Slice `s` consumes packed words 4s..4s+3; this lane's
+         // words are 4s + word_sel (K-lo half, UE4M3 scale byte 2s)
+         // and 4s + 2 + word_sel (K-hi half, scale byte 2s + 1).
+         uint32_t a_frag[2][4];
+-        const auto decode_slice = [&](const uint32_t& s, uint32_t(&a)[4]) {
++        const auto decode_slice = [&](const uint32_t& s, uint32_t (&a)[4]) {
+ #if FI_MEGAMOE_NVFP4_L1_RS_DEBUG_DECODE
+-          const uint4 q_r0 = reinterpret_cast<const uint4*>(prow_r0)[s];
+-          const uint4 q_r8 = reinterpret_cast<const uint4*>(prow_r8)[s];
++          const uint4 q_r0 =
++              *reinterpret_cast<const uint4*>(packed_base + WeightTile::fp4_offset(frag_row0, s));
++          const uint4 q_r8 = *reinterpret_cast<const uint4*>(
++              packed_base + WeightTile::fp4_offset(frag_row0 + 8, s));
+           const uint32_t sw_r0 = s < 2 ? scale_words_r0.x : scale_words_r0.y;
+           const uint32_t sw_r8 = s < 2 ? scale_words_r8.x : scale_words_r8.y;
+           flashinfer::megamoe::nvfp4::dequant_mode2_lop3_rs_word_pair_noshfl(
+@@ -1036,7 +1031,8 @@ if (warp_idx < kNumDispatchWarps) {
+               smem_nvfp4_lut[(sw_r8 >> ((s & 1u) * 16u)) & 0x7fu],
+               smem_nvfp4_lut[(sw_r8 >> ((s & 1u) * 16u + 8u)) & 0x7fu], keep_hi, a);
+ #else
+-          const uint4 q = reinterpret_cast<const uint4*>(prow)[s];
++          const uint4 q =
++              *reinterpret_cast<const uint4*>(packed_base + WeightTile::fp4_offset(decode_row, s));
+           const uint32_t sw = s < 2 ? scale_words.x : scale_words.y;
+           flashinfer::megamoe::nvfp4::dequant_mode2_lop3_rs_word_pair(
+               word_sel ? q.y : q.x, word_sel ? q.w : q.z,
+diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l2_body.inl b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l2_body.inl
+index b50930f..8ced413 100644
+--- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l2_body.inl
++++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l2_body.inl
+@@ -67,8 +67,9 @@ constexpr uint32_t SMEM_NVFP4_LUT_SIZE =
+     math::constexpr_align<uint32_t>(128u * sizeof(uint2), kSharedMemoryAlignment);
+ constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
+ constexpr uint32_t SMEM_B_SIZE_PER_STAGE = LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
+-constexpr uint32_t B_LOAD_BYTES_PER_ROW = 80u;
+-constexpr uint32_t SMEM_B_LOAD_SIZE_PER_STAGE = LOAD_BLOCK_N * B_LOAD_BYTES_PER_ROW;
++using WeightTile = flashinfer::megamoe::nvfp4::SplitWeightTile<kCompactWeights>;
++FI_MEGAMOE_STATIC_ASSERT(LOAD_BLOCK_N == WeightTile::kRows, "expected one weight tile per stage");
++constexpr uint32_t SMEM_B_LOAD_SIZE_PER_STAGE = WeightTile::kBytes;
+ // One per-128 activation scale is loaded for each row and BK128 tile.
+ constexpr uint32_t kL2SFAHalfStride =
+     math::constexpr_align<uint32_t>(BLOCK_M * sizeof(float), 128u) / sizeof(float);
+@@ -196,8 +197,9 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
+   if (non_epilogue_thread_idx >= 64u) {
+     full_barriers[s]->wait(p);
+     const uint32_t dequant_tid = non_epilogue_thread_idx - 64u;
+-    flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<64u, 8u>(
+-        reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut);
++    flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
++        64u, 8u, false, WeightTile::kBytesPerRow>(reinterpret_cast<uint8_t*>(smem_b[s]),
++                                                  dequant_tid, smem_nvfp4_lut);
+     cutlass::arch::fence_view_async_shared();
+     ptx::sync_aligned(64, 8);
+     if (dequant_tid == 0) dequant_barriers[s]->arrive();
+@@ -296,13 +298,12 @@ if (warp_idx == 0) {
+     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+       empty_barriers[stage_idx]->wait(phase ^ 1);
+
+-      const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
+-      // NVFP4 fused B+scale layout stores 64B packed FP4 + 16B
+-      // UE4M3 scale per BK128 row.
+-      const uint32_t k_idx = k_block_idx * B_LOAD_BYTES_PER_ROW;
++      const auto weight_coords = WeightTile::coords(local_expert_idx, shape_n / BLOCK_N,
++                                                    num_k_blocks, n_block_idx, k_block_idx);
+       if (cute::elect_one_sync()) {
+-        tma::copy<B_LOAD_BYTES_PER_ROW, LOAD_BLOCK_N, 0, b_dtype_t>(
+-            tensor_map_b_ptr, full_barriers[stage_idx], smem_b[stage_idx], k_idx, n_idx, 1);
++        tma::copy<WeightTile::kTmaInner, WeightTile::kTmaOuter, 0, b_dtype_t>(
++            tensor_map_b_ptr, full_barriers[stage_idx], smem_b[stage_idx], weight_coords.inner,
++            weight_coords.outer, 1);
+         full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_B_LOAD_SIZE_PER_STAGE);
+       }
+       __syncwarp();
+diff --git a/tests/moe/test_megamoe_nvfp4_compact_weights.py b/tests/moe/test_megamoe_nvfp4_compact_weights.py
+new file mode 100644
+index 0000000..976afc9
+--- /dev/null
++++ b/tests/moe/test_megamoe_nvfp4_compact_weights.py
+@@ -0,0 +1,44 @@
++import pytest
++import torch
++
++from flashinfer.megamoe import MegaMoESymmBuffer, nvfp4_mega_moe
++from flashinfer.megamoe.weights import transform_nvfp4_weights_for_mega_moe
++
++
++def test_nvfp4_compact_weights_preserve_packed_values():
++    generator = torch.Generator().manual_seed(42)
++
++    def input_weights(experts, n, k):
++        return (
++            torch.randint(256, (experts, n, k // 2), dtype=torch.uint8, generator=generator),
++            torch.randint(128, (experts, n, k // 16), dtype=torch.uint8, generator=generator),
++        )
++
++    l1 = input_weights(2, 256, 256)
++    l2 = input_weights(2, 256, 128)
++    padded = transform_nvfp4_weights_for_mega_moe(l1, l2)
++    compact = transform_nvfp4_weights_for_mega_moe(l1, l2, compact=True)
++
++    for (source, _), old, new in zip((l1, l2), padded, compact):
++        experts, n, half_k = source.shape
++        k_tiles = half_k * 2 // 128
++        assert new.shape == (experts, n // 128 * k_tiles, 9216)
++        assert new.is_contiguous()
++        assert old.nbytes - new.nbytes == new.shape[0] * new.shape[1] * 1024
++        # Check independently against the row-major output, including both
++        # L1 gate/up interleaving and more than one N and K tile.
++        fp4 = new[..., :8192].reshape(experts, n // 128, k_tiles, 4, 128, 16)
++        fp4 = fp4.permute(0, 1, 4, 2, 3, 5).reshape(experts, n, k_tiles, 64)
++        scales = new[..., 8192:].reshape(experts, n // 128, k_tiles, 128, 8)
++        scales = scales.permute(0, 1, 3, 2, 4).reshape(experts, n, k_tiles, 8)
++        expected = old.reshape(experts, n, k_tiles, 80)
++        assert torch.equal(fp4, expected[..., :64])
++        assert torch.equal(scales, expected[..., 64:72])
++
++
++@pytest.mark.parametrize("family", ["auto", "fused"])
++def test_nvfp4_compact_weights_require_explicit_split(family):
++    with pytest.raises(ValueError, match='require kernel_family="split"'):
++        nvfp4_mega_moe(None, None, None, None, kernel_family=family, compact_weights=True)
++    with pytest.raises(ValueError, match='require kernel_family="split"'):
++        MegaMoESymmBuffer.prewarm(None, kernel_family=family, compact_weights=True)

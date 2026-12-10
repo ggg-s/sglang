@@ -81,15 +81,17 @@ def _rebalance_scales(
     return encoded.view(torch.uint8), (global_scale * shift).contiguous()
 
 
-def convert_nvfp4_experts_for_fi(w13, s13, g13, w2, s2, g2):
+def convert_nvfp4_experts_for_fi(w13, s13, g13, w2, s2, g2, *, compact=False):
     """Returns (l1_weights, l2_weights, l1_global_scales, l2_global_scales)."""
     from flashinfer.megamoe import transform_nvfp4_weights_for_mega_moe
 
     s13, g13 = _rebalance_scales(s13, g13, gated=True)
     s2, g2 = _rebalance_scales(s2, g2, gated=False)
+    layout_args = {"compact": True} if compact else {}
     l1_w, l2_w = transform_nvfp4_weights_for_mega_moe(
         (_low_nibble_first_to_marlin(w13.view(torch.uint8)), s13),
         (_low_nibble_first_to_marlin(w2.view(torch.uint8)), s2),
+        **layout_args,
     )
     return l1_w, l2_w, g13, g2
 
@@ -103,6 +105,7 @@ def build_sm90_fi_nvfp4_mega_moe_experts_weights(experts) -> None:
             "SM90 NVFP4 MegaMoE (--moe-a2a-backend megamoe) does not support EPLB; "
             "disable --enable-eplb."
         )
+    compact = envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get() == "split_compact"
     l1_w, l2_w, l1_g, l2_g = convert_nvfp4_experts_for_fi(
         experts.w13_weight.data,
         experts.w13_weight_scale.data,
@@ -110,11 +113,13 @@ def build_sm90_fi_nvfp4_mega_moe_experts_weights(experts) -> None:
         experts.w2_weight.data,
         experts.w2_weight_scale.data,
         experts.w2_weight_scale_2.data,
+        compact=compact,
     )
     experts.mega_l1_weights = l1_w
     experts.mega_l2_weights = l2_w
     experts.mega_l1_global_scales = l1_g
     experts.mega_l2_global_scales = l2_g
+    experts._mega_moe_sm90_compact_weights = compact
     # MegaMoE is the only consumer of the expert weights from here on.
     for param in (
         experts.w13_weight,
@@ -162,9 +167,11 @@ def get_sm90_fi_nvfp4_symm_buffer(
             fast_math=True,
         )
         if envs.SGLANG_FLASHINFER_MEGAMOE_SM90_PREWARM.get():
-            num_modules = buf.prewarm(
-                kernel_family=envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get()
-            )
+            family = envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get()
+            if family == "split_compact":
+                num_modules = buf.prewarm(kernel_family="split", compact_weights=True)
+            else:
+                num_modules = buf.prewarm(kernel_family=family)
             logger.info("FI_MEGAMOE_PREWARM built %d modules", num_modules)
         _FI_SYMM_BUFFERS[key] = buf
     return buf
@@ -236,6 +243,11 @@ def run_sm90_fi_nvfp4_mega_routed(
     )
     buf.commit_staged(m)
     y = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=hidden_states.device)
+    kernel_family = envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get()
+    layout_args = {}
+    if experts._mega_moe_sm90_compact_weights:
+        kernel_family = "split"
+        layout_args["compact_weights"] = True
     fm.nvfp4_mega_moe(
         y,
         experts.mega_l1_weights,
@@ -244,6 +256,7 @@ def run_sm90_fi_nvfp4_mega_routed(
         num_tokens=m,
         l1_global_scales=experts.mega_l1_global_scales,
         l2_global_scales=experts.mega_l2_global_scales,
-        kernel_family=envs.SGLANG_FLASHINFER_MEGAMOE_SM90_KERNEL_FAMILY.get(),
+        kernel_family=kernel_family,
+        **layout_args,
     )
     return y[:num_tokens]
