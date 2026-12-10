@@ -290,19 +290,36 @@ class DFlyWorkerV2(BaseSpecWorker):
         hidden = logits_output.hidden_states[:bs]
         topk = self._topk_capture[:, :bs]
         if get_disagg().disaggregation_mode == "prefill":
-            req_to_token = batch.req_to_token_pool.req_to_token
-            token_positions = torch.stack(
-                [
-                    dfly_topk_to_token_positions(
-                        req_to_token[:, :seq_len]
-                        .index_select(0, batch.req_pool_indices[i : i + 1])
-                        .squeeze(0),
-                        topk[:, i],
+            # The batch's chunked request still has more prefill work.
+            final_chunk_rows = [
+                i for i, req in enumerate(batch.reqs) if req is not batch.chunked_req
+            ]
+            if final_chunk_rows:
+                req_to_token = batch.req_to_token_pool.req_to_token
+                seq_lens = batch.seq_lens_cpu.tolist()
+                token_positions = []
+                for i in final_chunk_rows:
+                    seq_len = seq_lens[i]
+                    token_positions.append(
+                        dfly_topk_to_token_positions(
+                            req_to_token[:, :seq_len]
+                            .index_select(0, batch.req_pool_indices[i : i + 1])
+                            .squeeze(0),
+                            topk[:, i],
+                        )
                     )
-                    for i, seq_len in enumerate(batch.seq_lens_cpu.tolist())
-                ]
-            )
-            result.dfly_pd_seed = DFlyPDSeed(hidden.clone(), token_positions.flatten(1))
+                result.dfly_pd_seed = DFlyPDSeed(
+                    hidden=(
+                        hidden.clone()
+                        if len(final_chunk_rows) == bs
+                        else hidden[final_chunk_rows]
+                    ),
+                    token_positions=torch.stack(token_positions).flatten(1),
+                    batch_to_seed_row={
+                        batch_row: seed_row
+                        for seed_row, batch_row in enumerate(final_chunk_rows)
+                    },
+                )
         else:
             self.state.write(
                 req_pool_indices=batch.req_pool_indices,

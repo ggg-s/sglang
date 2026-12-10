@@ -1232,6 +1232,7 @@ class SchedulerDisaggregationPrefillMixin:
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
+        dfly_pd_seed = result.dfly_pd_seed
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if self.spec_algorithm.is_eagle() and draft_input is not None:
@@ -1242,9 +1243,9 @@ class SchedulerDisaggregationPrefillMixin:
                 draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
                     "cpu", non_blocking=False
                 )
-        elif result.dfly_pd_seed is not None:
-            draft_hidden_states_cpu = result.dfly_pd_seed.hidden.cpu()
-            draft_dsa_topk_indices_cpu = result.dfly_pd_seed.token_positions.cpu()
+        elif dfly_pd_seed is not None:
+            draft_hidden_states_cpu = dfly_pd_seed.hidden.cpu()
+            draft_dsa_topk_indices_cpu = dfly_pd_seed.token_positions.cpu()
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1345,9 +1346,10 @@ class SchedulerDisaggregationPrefillMixin:
                         ].clone()
                     else:
                         req.output_dsa_topk_indices = None
-                elif result.dfly_pd_seed is not None:
-                    req.hidden_states_tensor = draft_hidden_states_cpu[i]
-                    req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[i]
+                elif dfly_pd_seed is not None:
+                    seed_row = dfly_pd_seed.batch_to_seed_row[i]
+                    req.hidden_states_tensor = draft_hidden_states_cpu[seed_row]
+                    req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[seed_row]
                 else:
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None

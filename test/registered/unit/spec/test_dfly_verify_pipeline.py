@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative import dfly_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -46,6 +47,59 @@ class TestDFlyCacheCompatibility(CustomTestCase):
 
 
 class TestDFlyPDSeed(CustomTestCase):
+    def test_prefill_seed_uses_only_final_chunk_rows(self):
+        worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+        worker._topk_capture = torch.tensor(
+            [[[12, -1], [21, 22], [31, 33]]], dtype=torch.int32
+        )
+        forward = Mock()
+        worker._target_worker = SimpleNamespace(forward_batch_generation=forward)
+        first, chunked, last = object(), object(), object()
+        req_to_token = torch.tensor(
+            [[21, 22, 0], [33, 32, 31], [11, 12, 0]], dtype=torch.int32
+        )
+
+        def run_prefill(reqs, pool_indices, seq_lens, hidden):
+            forward.return_value = GenerationBatchResult(
+                logits_output=SimpleNamespace(hidden_states=hidden),
+                next_token_ids=torch.arange(len(reqs)),
+            )
+            batch = SimpleNamespace(
+                reqs=reqs,
+                chunked_req=chunked,
+                batch_size=lambda: len(reqs),
+                forward_mode=SimpleNamespace(is_idle=lambda: False),
+                req_pool_indices=torch.tensor(pool_indices),
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens,
+                req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            )
+            return worker._forward_prefill(batch, None)
+
+        with (
+            get_context().override_server_args(disaggregation_mode="prefill"),
+            patch.object(
+                dfly_worker_v2,
+                "dfly_topk_to_token_positions",
+                wraps=dfly_worker_v2.dfly_topk_to_token_positions,
+            ) as map_positions,
+        ):
+            hidden = torch.tensor([[1.0], [2.0], [3.0]])
+            intermediate = run_prefill([chunked], [0], torch.tensor([2]), hidden[1:2])
+            self.assertIsNone(intermediate.dfly_pd_seed)
+            self.assertIsNone(intermediate.logits_output.hidden_states)
+            map_positions.assert_not_called()
+
+            mixed = run_prefill(
+                [first, chunked, last], [2, 0, 1], torch.tensor([2, 2, 3]), hidden
+            )
+            self.assertEqual(map_positions.call_count, 2)
+
+        seed = mixed.dfly_pd_seed
+        self.assertEqual(seed.batch_to_seed_row, {0: 0, 2: 1})
+        self.assertEqual(seed.hidden.tolist(), [[1.0], [3.0]])
+        self.assertEqual(seed.token_positions.tolist(), [[1, -1], [2, 0]])
+
     def test_seed_follows_request_positions_across_different_allocators(self):
         """Config-only prefill exports a seed even when draft weights are unavailable."""
         prefill_slots = torch.tensor([30, 31, 11, 12, 9], dtype=torch.int32)
@@ -98,6 +152,8 @@ class TestDFlyPDSeed(CustomTestCase):
             ),
         )
         prefill_batch = SimpleNamespace(
+            reqs=[object()],
+            chunked_req=None,
             batch_size=lambda: 1,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
             req_pool_indices=torch.tensor([0]),

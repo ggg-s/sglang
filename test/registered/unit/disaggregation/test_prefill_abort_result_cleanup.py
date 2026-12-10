@@ -1,6 +1,6 @@
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -20,6 +20,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.dfly_utils import DFlyPDSeed
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -189,6 +190,52 @@ class TestPrefillCompleteResult(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_mixed_dfly_seed_handoff_uses_original_batch_rows(self, cache):
+        scheduler = _Scheduler()
+        scheduler.enable_overlap = True
+        aborted = _Req(allocated=False)
+        chunked, first, last = _Req(), _Req(), _Req()
+        for i, req in enumerate((chunked, first, last)):
+            req.rid = f"active-{i}"
+            req.to_finish = None
+            req.pending_bootstrap = False
+            req.hidden_states_tensor = None
+            req.output_dsa_topk_indices = None
+            req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        chunked.tmp_end_idx = 64
+        scheduler.chunked_req = chunked
+        move([first, last], scheduler.prefill_launched_reqs)
+
+        batch = _batch(aborted)
+        batch.reqs = [aborted, chunked, first, last]
+        batch.chunked_req = chunked
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11, 12, 13, 14]),
+            dfly_pd_seed=DFlyPDSeed(
+                hidden=torch.tensor([[1.0], [3.0], [4.0]]),
+                token_positions=torch.tensor([[21, 22], [23, 24], [25, 26]]),
+                batch_to_seed_row={0: 0, 2: 1, 3: 2},
+            ),
+        )
+        scheduler.process_batch_result_disagg_prefill(batch, result)
+
+        self.assertIsNone(chunked.hidden_states_tensor)
+        self.assertIsNone(chunked.output_dsa_topk_indices)
+        self.assertEqual(first.hidden_states_tensor.tolist(), [3.0])
+        self.assertEqual(first.output_dsa_topk_indices.tolist(), [23, 24])
+        self.assertEqual(last.hidden_states_tensor.tolist(), [4.0])
+        self.assertEqual(last.output_dsa_topk_indices.tolist(), [25, 26])
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [first, last])
+        self.assertEqual(
+            scheduler.send_kv_chunk.call_args_list,
+            [
+                call(chunked, last_chunk=False, end_idx=64),
+                call(first, last_chunk=True),
+                call(last, last_chunk=True),
+            ],
+        )
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_ready_observes_accepted_token_and_speculative_sidecars(self, cache):

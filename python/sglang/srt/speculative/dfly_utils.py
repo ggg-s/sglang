@@ -8,6 +8,7 @@ import torch
 class DFlyPDSeed:
     hidden: torch.Tensor
     token_positions: torch.Tensor
+    batch_to_seed_row: dict[int, int]
 
     def map_device_tensors(
         self, convert: Callable[[torch.Tensor], torch.Tensor]
