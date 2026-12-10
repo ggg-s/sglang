@@ -86,8 +86,23 @@ class DFlyWorkerV2(BaseSpecWorker):
         self.device = self.model_runner.device
         self.block_size = int(get_spec().speculative_num_draft_tokens)
 
-        self.dfly = self._resolve_or_load_dfly_model()
-        self.dfly_config = self.dfly.dfly_config
+        draft_model_config = self._load_draft_model_config()
+        self.dfly = None
+        if get_disagg().disaggregation_mode == "prefill":
+            from sglang.srt.models.glm5_next_dfly import GLM53DFlyConfig
+
+            hf_config = draft_model_config.hf_config
+            if "DFlyGlm53DraftModel" not in (hf_config.architectures or ()):
+                raise ValueError("PD prefill requires a GLM-5.3-Flash DFly2 checkpoint")
+            self.dfly_config = GLM53DFlyConfig.from_model(hf_config)
+            self.dfly_config.validate_target(self.model_runner.model.model)
+            logger.info(
+                "Initialized PD prefill DFly2 seed capture from config at %s.",
+                draft_model_config.model_path,
+            )
+        else:
+            self.dfly = self._load_dfly_model(draft_model_config)
+            self.dfly_config = self.dfly.dfly_config
         if self.block_size != self.dfly_config.block_size:
             raise ValueError(
                 f"DFly draft ({self.dfly_config.block_size}) and verify "
@@ -102,19 +117,21 @@ class DFlyWorkerV2(BaseSpecWorker):
         self._topk_capture = self._alloc_topk_capture()
         self.state: Optional[DFlyRequestState] = None
 
-    def _resolve_or_load_dfly_model(self):
-        target_model = self.model_runner.model
+    def _load_draft_model_config(self) -> ModelConfig:
         draft_path = get_spec().speculative_draft_model_path
         if draft_path is None:
             raise ValueError("DFLY requires --speculative-draft-model-path")
 
-        draft_model_config = ModelConfig.from_server_args(
+        return ModelConfig.from_server_args(
             self.server_args,
             model_path=draft_path,
             model_revision=get_spec().speculative_draft_model_revision,
             is_draft_model=True,
             context_length=self.model_runner.model_config.context_len,
         )
+
+    def _load_dfly_model(self, draft_model_config: ModelConfig):
+        target_model = self.model_runner.model
         load_config = build_load_config(
             server_args=self.server_args,
             tp_rank=get_parallel().tp_rank,
@@ -151,7 +168,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             "Loaded standalone DFly2 draft %s from %s (layers=%d, block_size=%d, "
             "target_kv_layers=%s, target_index_layers=%s).",
             type(dfly).__name__,
-            draft_path,
+            draft_model_config.model_path,
             dfly.dfly_config.num_layers,
             dfly.dfly_config.block_size,
             dfly.dfly_config.target_kv_layers,
@@ -189,6 +206,9 @@ class DFlyWorkerV2(BaseSpecWorker):
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+        if self.dfly is None:
+            # PD prefill uses the target's top-k capture to export a seed.
+            return
         config = self.dfly_config
         self.state = DFlyRequestState(
             pool_size=req_to_token_pool.req_to_token.shape[0],

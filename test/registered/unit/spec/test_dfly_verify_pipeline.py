@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative import dfly_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dfly_utils import (
@@ -46,18 +47,56 @@ class TestDFlyCacheCompatibility(CustomTestCase):
 
 class TestDFlyPDSeed(CustomTestCase):
     def test_seed_follows_request_positions_across_different_allocators(self):
+        """Config-only prefill exports a seed even when draft weights are unavailable."""
         prefill_slots = torch.tensor([30, 31, 11, 12, 9], dtype=torch.int32)
-        prefill_topk = torch.tensor([[11, 30, -1], [9, 12, 31]], dtype=torch.int32)
+        prefill_topk = torch.tensor(
+            [[11, 30, -1, -1, -1], [9, 12, 31, -1, -1]], dtype=torch.int32
+        )
         hidden = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
         result = SimpleNamespace(
             logits_output=SimpleNamespace(hidden_states=hidden.unsqueeze(0)),
             next_token_ids=torch.tensor([6]),
         )
-        prefill_worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
-        prefill_worker._target_worker = SimpleNamespace(
-            forward_batch_generation=Mock(return_value=result)
+        indexers = [SimpleNamespace(topk_output_width=5) for _ in range(2)]
+        target_model = SimpleNamespace(
+            config=SimpleNamespace(model_type="glm5_next_text"),
+            layers=[
+                SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))
+                for indexer in indexers
+            ],
         )
-        prefill_worker._topk_capture = prefill_topk.unsqueeze(1)
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=SimpleNamespace(model=target_model),
+                device="cpu",
+                model_config=SimpleNamespace(context_len=8192),
+            ),
+            forward_batch_generation=Mock(return_value=result),
+        )
+        draft_model_config = SimpleNamespace(
+            model_path="draft-config",
+            hf_config=SimpleNamespace(
+                architectures=["DFlyGlm53DraftModel"],
+                num_hidden_layers=2,
+                qk_rope_head_dim=0,
+                index_kpool=4,
+                dflash_config={
+                    "target_kv_layers": [0, 1],
+                    "block_size": 6,
+                    "mask_token_id": 7,
+                    "target_index_topk": 2,
+                    "mtp_fusion": "slot0",
+                    "causal": True,
+                    "hidden_correction": {
+                        "attentive": {
+                            "source_layer": 1,
+                            "block_mode": "gated",
+                            "block_kv_in": "hidden_embed",
+                        },
+                    },
+                },
+            ),
+        )
         prefill_batch = SimpleNamespace(
             batch_size=lambda: 1,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
@@ -66,38 +105,61 @@ class TestDFlyPDSeed(CustomTestCase):
             seq_lens_cpu=torch.tensor([5]),
             req_to_token_pool=SimpleNamespace(req_to_token=prefill_slots.unsqueeze(0)),
         )
-        with patch.object(
-            dfly_worker_v2,
-            "get_disagg",
-            return_value=SimpleNamespace(disaggregation_mode="prefill"),
+        with (
+            get_context().override_server_args(
+                disaggregation_mode="prefill",
+                speculative_num_draft_tokens=6,
+                speculative_draft_model_path="draft-config",
+            ) as server_args,
+            get_parallel().override(tp_rank=0, tp_group=SimpleNamespace(world_size=1)),
+            patch.object(
+                dfly_worker_v2.ModelConfig,
+                "from_server_args",
+                return_value=draft_model_config,
+            ),
+            patch.object(
+                dfly_worker_v2,
+                "load_srt_model",
+                side_effect=AssertionError("Prefill tried to load draft weights"),
+            ),
         ):
+            prefill_worker = dfly_worker_v2.DFlyWorkerV2(
+                server_args, gpu_id=0, nccl_port=0, target_worker=target_worker
+            )
+            prefill_worker.alloc_memory_pool(
+                req_to_token_pool=prefill_batch.req_to_token_pool
+            )
+            self.assertIsNone(prefill_worker.state)
+            for indexer, topk in zip(indexers, prefill_topk):
+                indexer.dfly_topk_capture[0].copy_(topk)
             prefill_worker._forward_prefill(prefill_batch, None)
 
+        config = prefill_worker.dfly_config
         positions = result.dfly_pd_seed.token_positions[0]
-        self.assertEqual(positions.tolist(), [2, 0, -1, 4, 3, 1])
+        self.assertEqual(positions.tolist(), [2, 0, -1, -1, -1, 4, 3, 1, -1, -1])
         self.assertTrue(
-            has_valid_dfly_pd_positions(positions, num_layers=2, width=3, seq_len=5)
+            has_valid_dfly_pd_positions(positions, num_layers=2, width=5, seq_len=5)
         )
         self.assertFalse(
-            has_valid_dfly_pd_positions(positions, num_layers=2, width=3, seq_len=4)
+            has_valid_dfly_pd_positions(positions, num_layers=2, width=5, seq_len=4)
         )
         self.assertFalse(
             has_valid_dfly_pd_positions(
-                positions.masked_fill(torch.arange(6) < 3, -1),
+                positions.masked_fill(torch.arange(10) < 5, -1),
                 num_layers=2,
-                width=3,
+                width=5,
                 seq_len=5,
             )
         )
 
         worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
         worker.device = torch.device("cpu")
-        worker.dfly_config = SimpleNamespace(num_layers=2, target_index_topk=3)
+        worker.dfly_config = config
         worker.state = DFlyRequestState(
             pool_size=3,
             hidden_size=2,
             num_layers=2,
-            target_topk=3,
+            target_topk=5,
             dtype=torch.bfloat16,
             device=worker.device,
         )
@@ -118,7 +180,10 @@ class TestDFlyPDSeed(CustomTestCase):
         worker.seed_disagg_decode(batch)
 
         torch.testing.assert_close(worker.state.hidden[2], hidden)
-        self.assertEqual(worker.state.topk[:, 2].tolist(), [[71, 45, -1], [23, 72, 46]])
+        self.assertEqual(
+            worker.state.topk[:, 2].tolist(),
+            [[71, 45, -1, -1, -1], [23, 72, 46, -1, -1]],
+        )
         self.assertTrue((worker.state.topk[:, :2] == -1).all())
         self.assertIsNone(req.hidden_states_tensor)
         self.assertIsNone(req.output_dsa_topk_indices)

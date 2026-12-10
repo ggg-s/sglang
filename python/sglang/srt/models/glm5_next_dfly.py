@@ -152,6 +152,17 @@ class GLM53DFlyConfig:
             correction_layer=correction_layer,
         )
 
+    def validate_target(self, target) -> None:
+        if getattr(target.config, "model_type", None) != "glm5_next_text":
+            raise ValueError("GLM-5.3 DFly2 requires a GLM-5.3-Flash target")
+        for layer_id in self.target_index_layers:
+            attention = target.layers[layer_id].self_attn
+            indexer = getattr(attention, "indexer", None)
+            if getattr(indexer, "topk_output_width", None) != self.target_index_topk:
+                raise ValueError(
+                    f"DFly2 target layer {layer_id} needs a matching KPool indexer"
+                )
+
 
 class GLM53DFlyProjection(nn.Module):
     def __init__(self, config):
@@ -385,21 +396,11 @@ class DFlyGlm53DraftModel(nn.Module):
         self.candidates_out = candidates_out
 
     def bind_target_cache(self, target):
-        if getattr(target.config, "model_type", None) != "glm5_next_text":
-            raise ValueError("GLM-5.3 DFly2 requires a GLM-5.3-Flash target")
-        scales = []
-        for i in self.dfly_config.target_kv_layers:
-            attention = target.layers[i].self_attn
-            indexer = getattr(attention, "indexer", None)
-            if (
-                getattr(indexer, "topk_output_width", None)
-                != self.dfly_config.target_index_topk
-            ):
-                raise ValueError(
-                    f"DFly2 target layer {i} needs a matching KPool indexer"
-                )
-            scales.append(float(attention.attn_mqa.k_scale_float or 1.0))
-        self.kv_scales = tuple(scales)
+        self.dfly_config.validate_target(target)
+        self.kv_scales = tuple(
+            float(target.layers[i].self_attn.attn_mqa.k_scale_float or 1.0)
+            for i in self.dfly_config.target_kv_layers
+        )
 
     def _select_token(self, hidden):
         head = self.lm_head
