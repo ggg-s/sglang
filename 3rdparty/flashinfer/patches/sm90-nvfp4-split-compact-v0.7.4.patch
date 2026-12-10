@@ -468,7 +468,7 @@ index 7a91a56..884e687 100644
 +        compact_weights=compact_weights,
      )
 diff --git a/flashinfer/megamoe/weights.py b/flashinfer/megamoe/weights.py
-index b368a72..75d5596 100644
+index b368a72..8eef73d 100644
 --- a/flashinfer/megamoe/weights.py
 +++ b/flashinfer/megamoe/weights.py
 @@ -28,6 +28,7 @@ import torch
@@ -479,7 +479,7 @@ index b368a72..75d5596 100644
 
 
  def _interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
-@@ -76,13 +77,14 @@ def _transform_one(weights, group_size, interleave, decode_tiles):
+@@ -76,14 +77,24 @@ def _transform_one(weights, group_size, interleave, decode_tiles):
      rows = _braid_signs(rows)
      if not decode_tiles:
          return rows.reshape(e, n, k // 128 * 80).contiguous()
@@ -489,15 +489,28 @@ index b368a72..75d5596 100644
 +    # aligned. Tile index = n_tile * k_blocks + k.
      nt, kb = n // MXFP4_TILE_ROWS, k // 128
      tiled = rows.reshape(e, nt, MXFP4_TILE_ROWS, kb, 80).permute(0, 1, 3, 2, 4)
-     fp4 = tiled[..., :64].reshape(e, nt, kb, MXFP4_TILE_ROWS, 4, 16)
-     fp4 = fp4.permute(0, 1, 2, 4, 3, 5).reshape(e, nt * kb, MXFP4_TILE_ROWS * 64)
+-    fp4 = tiled[..., :64].reshape(e, nt, kb, MXFP4_TILE_ROWS, 4, 16)
+-    fp4 = fp4.permute(0, 1, 2, 4, 3, 5).reshape(e, nt * kb, MXFP4_TILE_ROWS * 64)
 -    sf = tiled[..., 64:68].reshape(e, nt * kb, MXFP4_TILE_ROWS * 4)
+-    return torch.cat((fp4, sf), dim=-1).contiguous()
 +    scale_bytes = 128 // group_size
-+    sf = tiled[..., 64 : 64 + scale_bytes].reshape(e, nt * kb, MXFP4_TILE_ROWS * scale_bytes)
-     return torch.cat((fp4, sf), dim=-1).contiguous()
++    fp4_tile_bytes = MXFP4_TILE_ROWS * 64
++    tile_bytes = fp4_tile_bytes + MXFP4_TILE_ROWS * scale_bytes
++    output = torch.empty((e, nt, kb, tile_bytes), dtype=rows.dtype, device=rows.device)
++
++    # Keep the N and K tile axes separate so the strided sources remain views.
++    fp4 = tiled[..., :64].view(e, nt, kb, MXFP4_TILE_ROWS, 4, 16)
++    output_fp4 = output[..., :fp4_tile_bytes].view(e, nt, kb, 4, MXFP4_TILE_ROWS, 16)
++    output_fp4.copy_(fp4.permute(0, 1, 2, 4, 3, 5))
++    output_scales = output[..., fp4_tile_bytes:].view(
++        e, nt, kb, MXFP4_TILE_ROWS, scale_bytes
++    )
++    output_scales.copy_(tiled[..., 64 : 64 + scale_bytes])
++    return output.view(e, nt * kb, tile_bytes)
 
 
-@@ -104,6 +106,8 @@ def _transform(l1_weights, l2_weights, group_size, decode_tiles):
+ def _transform(l1_weights, l2_weights, group_size, decode_tiles):
+@@ -104,6 +115,8 @@ def _transform(l1_weights, l2_weights, group_size, decode_tiles):
  def transform_nvfp4_weights_for_mega_moe(
      l1_weights: Tuple[torch.Tensor, torch.Tensor],
      l2_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -506,7 +519,7 @@ index b368a72..75d5596 100644
  ) -> Tuple[torch.Tensor, torch.Tensor]:
      """Return braided NVFP4 weights for both fused and split SM90 kernels.
 
-@@ -118,13 +122,17 @@ def transform_nvfp4_weights_for_mega_moe(
+@@ -118,13 +131,17 @@ def transform_nvfp4_weights_for_mega_moe(
          in Marlin byte order and raw UINT8 E4M3 scale bytes per 16 values with
          ``6 * scale <= 448``.
 
