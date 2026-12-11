@@ -26,6 +26,7 @@ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.cp.interleave import is_interleave_extend
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
@@ -259,9 +260,12 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if max_tokens_per_rank <= cap:
         return True
-    assert not getattr(moe.experts, "_mega_moe_weights_localized", False), (
+    assert not (
+        getattr(moe.experts, "_mega_moe_weights_localized", False)
+        or getattr(moe.experts, "_mega_moe_sm90_fi_nvfp4", False)
+    ), (
         f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
-        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; localized "
+        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; packed "
         f"weights have no non-mega fallback — raise the env var to cover the "
         f"per-rank rows"
     )
@@ -522,6 +526,14 @@ def _run_mega_routed(
             else float(moe.routed_scaling_factor)
         )
 
+    num_token_non_padded = None
+    if (
+        getattr(moe.experts, "_mega_moe_sm90_fi_nvfp4", False)
+        and forward_batch is not None
+        and is_interleave_extend(forward_batch)
+    ):
+        num_token_non_padded = forward_batch.moe_num_token_non_padded()
+
     return run_mega_routed_experts(
         moe.experts,
         hidden_states,
@@ -541,6 +553,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -585,6 +598,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -632,6 +646,7 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             top_k=top_k,
             routed_scaling_factor=routed_scaling_factor,
+            num_token_non_padded=num_token_non_padded,
         )
 
     mma_type = _mega_moe_mma_type(experts)

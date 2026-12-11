@@ -4,8 +4,16 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.arg_groups import cp_tp_group_sharing_hook, speculative_hook
+from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.arg_groups.overrides import _a2a_ep_size, run_post_process_pass
+from sglang.srt.layers.attention.dsa import kpool_prefill_cuda_graph
+from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import dfly_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dfly_utils import (
@@ -45,8 +53,231 @@ class TestDFlyCacheCompatibility(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "physical KPool indices"):
             worker.init_attention_backends()
 
+    def test_cp_validation_only_allows_group_sharing_on_pd_prefill(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"]
+            )
+        )
+        linear = SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=16)
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = ServerArgs(
+                    model_path="target",
+                    device="cuda",
+                    tp_size=4,
+                    attn_cp_size=4,
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="mooncake",
+                    speculative_algorithm="DFLY",
+                    speculative_num_draft_tokens=6,
+                )
+                with patch.object(
+                    cp_tp_group_sharing_hook, "mambaish_config", return_value=linear
+                ):
+                    if mode != "prefill":
+                        with self.assertRaisesRegex(ValueError, "DFLY on PD prefill"):
+                            cp_tp_group_sharing_hook.resolve_cp_tp_group_sharing(
+                                args, model
+                            )
+                        with self.assertRaisesRegex(ValueError, "requires PD prefill"):
+                            speculative_hook._handle_dfly(args)
+                        continue
+
+                    cp_tp_group_sharing_hook.resolve_cp_tp_group_sharing(args, model)
+                    self.assertTrue(resolved_view(args).enable_cp_tp_group_sharing)
+                    speculative_hook._handle_dfly(args)
+                    self.assertEqual(resolved_view(args).speculative_num_steps, 1)
+
+    def test_pd_prefill_cp_admits_only_hopper_nvfp4_megamoe_with_full_ep(self):
+        linear = SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=16)
+        for sm90, quantization, ep_size, error in (
+            (True, "modelopt_fp4", 1, None),
+            (True, "modelopt_fp4", 4, None),
+            (True, "modelopt_fp4", 2, "EP to span the TP group"),
+            (True, "fp8", 4, "ModelOpt NVFP4 on SM90"),
+            (False, "modelopt_fp4", 4, "ModelOpt NVFP4 on SM90"),
+        ):
+            with self.subTest(sm90=sm90, quantization=quantization, ep_size=ep_size):
+                args = ServerArgs(
+                    model_path="target",
+                    device="cuda",
+                    tp_size=4,
+                    ep_size=ep_size,
+                    moe_a2a_backend="megamoe",
+                    attn_cp_size=4,
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                    disaggregation_mode="prefill",
+                    disaggregation_transfer_backend="mooncake",
+                    speculative_algorithm="DFLY",
+                    speculative_num_draft_tokens=6,
+                )
+                model = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["Glm5NextForConditionalGeneration"]
+                    ),
+                    quantization=quantization,
+                )
+                with (
+                    patch.object(
+                        cp_tp_group_sharing_hook, "mambaish_config", return_value=linear
+                    ),
+                    patch.object(
+                        cp_tp_group_sharing_hook,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_sm90=sm90),
+                    ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            cp_tp_group_sharing_hook.resolve_cp_tp_group_sharing(
+                                args, model
+                            )
+                        continue
+                    cp_tp_group_sharing_hook.resolve_cp_tp_group_sharing(args, model)
+                    run_post_process_pass(args, _a2a_ep_size)
+                    speculative_hook._handle_dfly(args)
+                    self.assertTrue(resolved_view(args).enable_cp_tp_group_sharing)
+                    self.assertEqual(resolved_view(args).ep_size, 4)
+
 
 class TestDFlyPDSeed(CustomTestCase):
+    def test_cp_final_chunk_seed_uses_owner_slots_with_eager_and_breakable_capture(
+        self,
+    ):
+        worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+        reqs = [object(), object(), object()]
+        hidden = torch.tensor([[1.0], [2.0], [3.0]])
+        req_to_token = torch.tensor(
+            [[11, 13, 12, 14, 15], [21, 22, 23, 0, 0], [32, 33, 31, 0, 0]],
+            dtype=torch.int32,
+        )
+        for extend_lens, use_breakable in (
+            ([5, 3, 2], False),
+            ([5, 3, 2], True),
+            ([1, 1, 1], False),
+        ):
+            with self.subTest(extend_lens=extend_lens, use_breakable=use_breakable):
+                cp_size = 4
+                is_sharded = sum(extend_lens) >= cp_size
+                if is_sharded:
+                    query_slots = torch.tensor(
+                        [[-1, -1]] * 4
+                        + [[13, 11]]
+                        + [[-1, -1]] * 2
+                        + [[22, -1], [-1, -1], [31, 32]],
+                        dtype=torch.int32,
+                    )
+                    last_owner = 1
+                else:
+                    query_slots = torch.tensor(
+                        [[13, 11], [22, -1], [31, 32]], dtype=torch.int32
+                    )
+                    last_owner = 2
+                expected_by_rank = torch.full((cp_size, 2, 2), -1, dtype=torch.int32)
+                expected_by_rank[0, 0] = torch.tensor([1, 0])
+                expected_by_rank[last_owner, 1] = torch.tensor([2, 0])
+                for cp_rank in range(cp_size):
+                    with get_parallel().override(
+                        attn_cp_rank=cp_rank, attn_cp_size=cp_size
+                    ):
+                        shifted_slots = query_slots + cp_rank * 100 * (query_slots > 0)
+                        topk = (
+                            shifted_slots[cp_rank::cp_size]
+                            if is_sharded
+                            else shifted_slots
+                        )
+                        metadata = (
+                            InterleaveContextParallelMetadata(
+                                per_rank_actual_token=[4] * cp_size,
+                                per_rank_logical_token=[3, 3, 2, 2],
+                            )
+                            if is_sharded
+                            else None
+                        )
+                        forward_batch = SimpleNamespace(
+                            forward_mode=ForwardMode.EXTEND,
+                            attn_cp_metadata=metadata,
+                            extend_num_tokens=sum(extend_lens),
+                            extend_seq_lens_cpu=extend_lens,
+                            extend_seq_lens=torch.tensor(extend_lens),
+                        )
+                        indexer = SimpleNamespace(
+                            dfly_topk_capture=torch.full((3, 2), 999, dtype=torch.int32)
+                        )
+                        if use_breakable:
+                            indexer._capture_dfly_prefill_topk = lambda topk, batch: (
+                                IndexerKPool._capture_dfly_prefill_topk(
+                                    indexer, topk, batch
+                                )
+                            )
+                            indexer._forward_cuda_impl = Mock(return_value=topk)
+                            graph_buffer = torch.empty((4, 2), dtype=torch.int32)
+                            with patch.object(
+                                kpool_prefill_cuda_graph,
+                                "get_tc_piecewise_forward_context",
+                                return_value=SimpleNamespace(
+                                    forward_batch=forward_batch
+                                ),
+                            ):
+                                kpool_prefill_cuda_graph._kpool_indexer_prefill_with_output(
+                                    indexer,
+                                    graph_buffer,
+                                    graph_buffer,
+                                    graph_buffer,
+                                    graph_buffer,
+                                    0,
+                                )
+                            self.assertTrue(
+                                torch.equal(graph_buffer[: len(topk)], topk)
+                            )
+                            self.assertTrue(torch.all(graph_buffer[len(topk) :] == -1))
+                        else:
+                            IndexerKPool._capture_dfly_prefill_topk(
+                                indexer, topk, forward_batch
+                            )
+                        if is_sharded:
+                            for batch_row, owner in enumerate((0, 3, 1)):
+                                if cp_rank != owner:
+                                    self.assertEqual(
+                                        indexer.dfly_topk_capture[batch_row].tolist(),
+                                        [-1, -1],
+                                    )
+                        batch = SimpleNamespace(
+                            reqs=reqs,
+                            chunked_req=reqs[1],
+                            extend_lens=extend_lens,
+                            req_pool_indices=torch.arange(3),
+                            seq_lens_cpu=torch.tensor([5, 3, 3]),
+                            req_to_token_pool=SimpleNamespace(
+                                req_to_token=req_to_token
+                                + cp_rank * 100 * (req_to_token > 0)
+                            ),
+                        )
+
+                        def gather(local_positions):
+                            torch.testing.assert_close(
+                                local_positions, expected_by_rank[cp_rank]
+                            )
+                            return expected_by_rank.flatten(0, 1)
+
+                        with patch.object(
+                            dfly_worker_v2,
+                            "attn_cp_interleave_gather",
+                            side_effect=gather,
+                        ):
+                            seed = worker._make_pd_seed(
+                                batch, hidden, indexer.dfly_topk_capture.unsqueeze(0)
+                            )
+                        self.assertEqual(seed.batch_to_seed_row, {0: 0, 2: 1})
+                        self.assertEqual(seed.hidden.tolist(), [[1.0], [3.0]])
+                        self.assertEqual(
+                            seed.token_positions.tolist(), [[1, 0], [2, 0]]
+                        )
+
     def test_prefill_seed_uses_only_final_chunk_rows(self):
         worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
         worker._topk_capture = torch.tensor(

@@ -64,8 +64,9 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     # target's gathered hidden states and runs its draft with ordinary TP.
     # Both integrated and PD prefill consume the CP-gathered target states.
     if cfg.speculative_algorithm is not None:
+        algorithm = cfg.speculative_algorithm.upper()
         if arch == "KimiK31ForConditionalGeneration":
-            if cfg.speculative_algorithm.upper() != "DFLASH":
+            if algorithm != "DFLASH":
                 raise ValueError(
                     "Kimi-K3.1 CP-TP group sharing only supports "
                     "--speculative-algorithm DFLASH."
@@ -74,13 +75,18 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             raise ValueError(
                 "--speculative-algorithm is not supported with CP-TP group sharing."
             )
-        elif cfg.speculative_algorithm != "DFLASH" and (
-            cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
-            or cfg.speculative_draft_model_path not in (None, cfg.model_path)
-            or cfg.speculative_eagle_topk not in (None, 1)
+        elif (
+            algorithm != "DFLASH"
+            and not (algorithm == "DFLY" and cfg.disaggregation_mode == "prefill")
+            and (
+                algorithm not in ("EAGLE", "NEXTN")
+                or cfg.speculative_draft_model_path not in (None, cfg.model_path)
+                or cfg.speculative_eagle_topk not in (None, 1)
+            )
         ):
             raise ValueError(
-                "CP/TP group sharing only supports DFLASH or native MTP with top-k 1."
+                "CP/TP group sharing supports DFLASH, native MTP with top-k 1, "
+                "or DFLY on PD prefill."
             )
 
     unsupported = {
@@ -110,6 +116,18 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             }
     elif arch == "Glm5NextForConditionalGeneration":
         if cfg.disaggregation_mode != "null":
+            megamoe = view.moe_a2a_backend == "megamoe"
+            if megamoe:
+                if not get_platform().is_sm90 or model.quantization != "modelopt_fp4":
+                    raise ValueError(
+                        "GLM-5.3-Flash PD with prefill CP and MegaMoE requires "
+                        "ModelOpt NVFP4 on SM90."
+                    )
+                if view.ep_size not in (1, cfg.tp_size):
+                    raise ValueError(
+                        "GLM-5.3-Flash PD with prefill CP and MegaMoE requires "
+                        "EP to span the TP group."
+                    )
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
@@ -119,7 +137,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1,
+                "enable-waterfill": cfg.enable_waterfill,
+                "ep-size > 1 without MegaMoE": view.ep_size > 1 and not megamoe,
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).

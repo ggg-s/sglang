@@ -527,6 +527,27 @@ class TestMhcOnTheDeclarations(CustomTestCase):
             parallel,
         )
 
+    def test_mhc_megamoe_keeps_its_complete_output_on_the_cp_shard(self):
+        parallel = parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=4,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            moe_ep_size=4,
+            moe_tp_size=1,
+        )
+        communicator = build_mhc(
+            layer_case(1, 3, sparse=True, previous_sparse=True),
+            parallel,
+            a2a=True,
+            dsa_cp=True,
+        )
+        cp = communicator.ffn.plan.paths.get(BatchVariant.CONTEXT_PARALLEL)
+        self.assertEqual(cp.output.layout.sharded, {TokenAxis.ATTN_CP})
+        self.assertIsNone(cp.output.group)
+        self.assertIs(cp.output_move, keep_output)
+
     def test_a_moe_gathered_over_moe_cp_is_rejected(self):
         # A MoE-CP gather (MoE DP narrower than CP), which MHC has not been run with.
         for prefill_cp in (True, False):

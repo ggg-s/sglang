@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_rows_per_chunk,
     mqa_logits_should_chunk,
 )
+from sglang.srt.layers.cp.interleave import is_interleave_extend
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
@@ -62,7 +63,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
-from sglang.srt.runtime_context import get_device, get_exec
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -1633,16 +1634,25 @@ class IndexerKPool(MultiPlatformOp):
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
 
     def _capture_dfly_prefill_topk(
-        self, topk_indices: torch.Tensor, extend_seq_lens: torch.Tensor
+        self, topk_indices: torch.Tensor, forward_batch: ForwardBatch
     ) -> None:
         capture = self.dfly_topk_capture
-        if capture is None or topk_indices.shape[0] == 0:
+        if capture is None:
+            return
+        extend_seq_lens = forward_batch.extend_seq_lens
+        capture = capture[: extend_seq_lens.numel()]
+        if topk_indices.shape[0] == 0:
+            capture.fill_(-1)
             return
         last_rows = extend_seq_lens.cumsum(0, dtype=torch.long) - 1
-        selected = topk_indices.index_select(0, last_rows.clamp_min(0))
-        capture[: last_rows.numel()].copy_(
-            selected.masked_fill(extend_seq_lens[:, None] == 0, -1)
-        )
+        valid = extend_seq_lens > 0
+        if is_interleave_extend(forward_batch):
+            parallel = get_parallel()
+            cp_size = parallel.attn_cp_size
+            valid &= last_rows.remainder(cp_size) == parallel.attn_cp_rank
+            last_rows = last_rows // cp_size
+        selected = topk_indices.index_select(0, last_rows.masked_fill(~valid, 0))
+        capture.copy_(selected.masked_fill(~valid[:, None], -1))
 
     def forward_cuda(
         self,
@@ -1689,10 +1699,10 @@ class IndexerKPool(MultiPlatformOp):
             layer_id,
             need_indices,
         )
-        if capture is not None and output is not None and output.shape[0]:
+        if capture is not None and output is not None:
             if forward_batch.forward_mode.is_extend_without_speculative():
-                self._capture_dfly_prefill_topk(output, forward_batch.extend_seq_lens)
-            elif forward_batch.forward_mode.is_target_verify():
+                self._capture_dfly_prefill_topk(output, forward_batch)
+            elif forward_batch.forward_mode.is_target_verify() and output.shape[0]:
                 capture[: output.shape[0]].copy_(output)
         return output if return_indices else None
 

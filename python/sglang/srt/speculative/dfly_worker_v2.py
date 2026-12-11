@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from itertools import accumulate
 from typing import Optional
 
 import torch
@@ -16,6 +17,7 @@ from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
+from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
@@ -290,36 +292,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         hidden = logits_output.hidden_states[:bs]
         topk = self._topk_capture[:, :bs]
         if get_disagg().disaggregation_mode == "prefill":
-            # The batch's chunked request still has more prefill work.
-            final_chunk_rows = [
-                i for i, req in enumerate(batch.reqs) if req is not batch.chunked_req
-            ]
-            if final_chunk_rows:
-                req_to_token = batch.req_to_token_pool.req_to_token
-                seq_lens = batch.seq_lens_cpu.tolist()
-                token_positions = []
-                for i in final_chunk_rows:
-                    seq_len = seq_lens[i]
-                    token_positions.append(
-                        dfly_topk_to_token_positions(
-                            req_to_token[:, :seq_len]
-                            .index_select(0, batch.req_pool_indices[i : i + 1])
-                            .squeeze(0),
-                            topk[:, i],
-                        )
-                    )
-                result.dfly_pd_seed = DFlyPDSeed(
-                    hidden=(
-                        hidden.clone()
-                        if len(final_chunk_rows) == bs
-                        else hidden[final_chunk_rows]
-                    ),
-                    token_positions=torch.stack(token_positions).flatten(1),
-                    batch_to_seed_row={
-                        batch_row: seed_row
-                        for seed_row, batch_row in enumerate(final_chunk_rows)
-                    },
-                )
+            result.dfly_pd_seed = self._make_pd_seed(batch, hidden, topk)
         else:
             self.state.write(
                 req_pool_indices=batch.req_pool_indices,
@@ -331,6 +304,63 @@ class DFlyWorkerV2(BaseSpecWorker):
             bonus_tokens=result.next_token_ids, new_seq_lens=batch.seq_lens
         )
         return result
+
+    def _make_pd_seed(
+        self, batch: ScheduleBatch, hidden: torch.Tensor, topk: torch.Tensor
+    ) -> Optional[DFlyPDSeed]:
+        final_chunk_rows = [
+            i for i, req in enumerate(batch.reqs) if req is not batch.chunked_req
+        ]
+        if not final_chunk_rows:
+            return None
+
+        parallel = get_parallel()
+        cp_size = parallel.attn_cp_size
+        if cp_size > 1:
+            # Interleave assigns flattened query row j to CP rank j % cp_size.
+            # Use the same owner for short prefills that run on every rank.
+            last_rows = [end - 1 for end in accumulate(batch.extend_lens)]
+            cp_rank = parallel.attn_cp_rank
+            missing_positions = topk.new_full((topk.shape[0], topk.shape[2]), -1)
+
+        req_to_token = batch.req_to_token_pool.req_to_token
+        seq_lens = batch.seq_lens_cpu.tolist()
+        positions_by_request = []
+        for i in final_chunk_rows:
+            if cp_size > 1 and last_rows[i] % cp_size != cp_rank:
+                positions_by_request.append(missing_positions)
+                continue
+            seq_len = seq_lens[i]
+            positions_by_request.append(
+                dfly_topk_to_token_positions(
+                    req_to_token[:, :seq_len]
+                    .index_select(0, batch.req_pool_indices[i : i + 1])
+                    .squeeze(0),
+                    topk[:, i],
+                )
+            )
+
+        token_positions = torch.stack(positions_by_request).flatten(1)
+        if cp_size > 1:
+            # Only the owner has positions for a given request. Exchange
+            # logical positions so peers need no knowledge of its KV slots.
+            token_positions = (
+                attn_cp_interleave_gather(token_positions)
+                .unflatten(0, (cp_size, len(final_chunk_rows)))
+                .amax(dim=0)
+            )
+        return DFlyPDSeed(
+            hidden=(
+                hidden.clone()
+                if len(final_chunk_rows) == hidden.shape[0]
+                else hidden[final_chunk_rows]
+            ),
+            token_positions=token_positions,
+            batch_to_seed_row={
+                batch_row: seed_row
+                for seed_row, batch_row in enumerate(final_chunk_rows)
+            },
+        )
 
     def seed_disagg_decode(self, batch: ScheduleBatch) -> None:
         hidden = async_h2d_stack(

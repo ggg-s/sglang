@@ -213,14 +213,20 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    glm_prefill_cp = (
+        model_label == "Glm5NextForConditionalGeneration"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.enable_cp_tp_group_sharing
+        and get_platform().is_sm90
+    )
+    if kimi or glm_prefill_cp:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
-        # Kimi repacks its experts at load and has no non-mega fallback, so the
+        # Repacked experts have no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
         if prefill_tokens > ep_capacity:
@@ -237,7 +243,7 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     if cfg.enable_prefill_cp:
         token_partition_size = cfg.attn_cp_size
         token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
+        token_alignment = token_partition_size if kimi or glm_prefill_cp else 1
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size

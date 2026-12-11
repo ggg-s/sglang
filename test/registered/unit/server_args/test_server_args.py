@@ -789,6 +789,49 @@ class TestPrepareServerArgs(CustomTestCase):
                 ):
                     validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
+    def test_glm_hopper_megamoe_cp_budget_includes_alignment_and_graph_buckets(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import (
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+
+        with override_platform(is_cuda=True, is_sm90=True, is_hip=False):
+            for graph, required, error in (
+                (PhaseConfig(backend="disabled"), 4, "13 tokens"),
+                (PhaseConfig(backend="breakable", bs=[17]), 8, "required_per_rank=8"),
+            ):
+                with self.subTest(graph=graph.backend):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        disaggregation_mode="prefill",
+                        moe_a2a_backend="megamoe",
+                        tp_size=4,
+                        ep_size=4,
+                        attn_cp_size=4,
+                        enable_prefill_cp=True,
+                        cp_strategy="interleave",
+                        chunked_prefill_size=9,
+                        max_prefill_tokens=13,
+                        cuda_graph_config=CudaGraphConfig(prefill=graph),
+                    )
+                    declare_resolution(
+                        args, "cp_tp_group_sharing", enable_cp_tp_group_sharing=True
+                    )
+                    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+                    with (
+                        cap.override(required - 1),
+                        self.assertRaisesRegex(ValueError, error),
+                    ):
+                        validate_mega_moe_token_budget(
+                            args, "Glm5NextForConditionalGeneration"
+                        )
+                    with cap.override(required):
+                        validate_mega_moe_token_budget(
+                            args, "Glm5NextForConditionalGeneration"
+                        )
+
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
 

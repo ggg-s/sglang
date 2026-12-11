@@ -3409,7 +3409,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     kv_checksum_computer=None,
                     batch_result_processor=SchedulerBatchResultProcessor(**fields),
                 )
-                queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+                queue.spec_algorithm = SpeculativeAlgorithm.NONE
                 queue.metadata_buffers = buffers
                 req = SimpleNamespace(
                     rid="r0",
@@ -3467,7 +3467,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     _maybe_update_reasoning_tokens=lambda req, token_id: None
                 ),
             )
-            queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+            queue.spec_algorithm = SpeculativeAlgorithm.NONE
             queue.metadata_buffers = buffers
             sampling_mask_rows = SamplingMaskRows()
             sampling_mask_rows.append(

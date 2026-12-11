@@ -16,14 +16,24 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    InterleaveCPStrategy,
+)
+from sglang.srt.layers.moe import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    mega_moe,
+    mega_moe_sm90_fi_nvfp4,
+)
 from sglang.srt.layers.moe import mega_gate as mega_gate_runtime
-from sglang.srt.layers.moe import mega_moe
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer_module
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import draft_model_build_scope
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -57,6 +67,110 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
     def tearDown(self):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
+
+    def test_sm90_nvfp4_cp_keeps_physical_launch_size_and_masks_replayed_padding(self):
+        hidden = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+        topk_ids = torch.tensor([[3, 1], [2, 0], [3, 0], [2, 1]], dtype=torch.int32)
+        topk_weights = torch.full((4, 2), 0.5)
+        experts = SimpleNamespace(
+            _mega_moe_sm90_fi_nvfp4=True,
+            _mega_moe_sm90_compact_weights=False,
+            mega_l1_weights=object(),
+            mega_l2_weights=object(),
+            mega_l1_global_scales=object(),
+            mega_l2_global_scales=object(),
+            moe_runner_config=SimpleNamespace(swiglu_limit=10.0),
+        )
+        moe = SimpleNamespace(
+            config=SimpleNamespace(
+                hidden_size=4, moe_intermediate_size=8, num_experts_per_tok=2
+            ),
+            experts=experts,
+            gate=lambda x, **kwargs: x,
+            topk=lambda *args: SimpleNamespace(
+                topk_ids=topk_ids, topk_weights=topk_weights
+            ),
+            is_hash=False,
+            num_fused_shared_experts=0,
+            mega_shared_l1_weights=None,
+            mega_shared_l2_weights=None,
+            routed_scaling_factor_fused_in_topk=True,
+        )
+        physical_tokens = hidden.shape[0]
+        buf = SimpleNamespace(
+            x=torch.empty_like(hidden),
+            x_sf=object(),
+            topk_idx=torch.empty_like(topk_ids),
+            topk_weights=torch.empty_like(topk_weights),
+            commit_staged=MagicMock(),
+        )
+        dg = self.deep_gemm
+
+        def pre_dispatch(
+            x, ids, weights, out, _, out_ids, out_weights, *, num_tokens, **kwargs
+        ):
+            self.assertEqual(num_tokens, physical_tokens)
+            out.copy_(x)
+            out_ids.copy_(ids)
+            out_weights.copy_(weights)
+
+        dg.mega_moe_pre_dispatch_sm90 = pre_dispatch
+        fm = ModuleType("flashinfer.megamoe")
+
+        def combine(out, l1, l2, staged, *, num_tokens, **kwargs):
+            self.assertEqual(num_tokens, physical_tokens)
+            out.copy_(staged.x.masked_fill(staged.topk_idx[:, :1] == -1, 0))
+
+        fm.nvfp4_mega_moe = combine
+        flashinfer = ModuleType("flashinfer")
+        flashinfer.megamoe = fm
+        batch = object.__new__(ForwardBatch)
+        batch.forward_mode = ForwardMode.EXTEND
+        batch.input_ids = torch.zeros(physical_tokens, dtype=torch.long)
+        batch.attn_cp_metadata = InterleaveContextParallelMetadata(
+            per_rank_actual_token=[physical_tokens] * 4,
+            per_rank_logical_token=[3, 3, 2, 2],
+        )
+        with (
+            patch.dict(
+                sys.modules,
+                {"deep_gemm": dg, "flashinfer": flashinfer, "flashinfer.megamoe": fm},
+            ),
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.object(mega_moe, "_mega_moe_buffer", return_value=buf),
+            patch.object(mega_moe, "should_use_mega_gate", return_value=False),
+            patch.object(
+                mega_moe_sm90_fi_nvfp4, "get_is_capture_mode", return_value=False
+            ),
+            patch.object(
+                cp_base, "get_cp_strategy", return_value=InterleaveCPStrategy(4)
+            ),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            get_parallel().override(attn_cp_rank=0, attn_cp_size=4),
+        ):
+            # First take the eager rank-local count. Replay updates this same
+            # tensor in place while the physical input shape stays fixed.
+            for live_tokens in (3, 2, 0):
+                with self.subTest(live_tokens=live_tokens):
+                    bound = batch.attn_cp_metadata.moe_local_token_count
+                    if bound is not None:
+                        bound.fill_(live_tokens)
+                    output = mega_moe._run_mega_routed(
+                        moe, hidden, batch, None, physical_tokens
+                    )
+                    buf.commit_staged.assert_called_with(physical_tokens)
+                    torch.testing.assert_close(
+                        buf.topk_idx[:live_tokens], topk_ids[:live_tokens]
+                    )
+                    torch.testing.assert_close(
+                        buf.topk_weights[:live_tokens], topk_weights[:live_tokens]
+                    )
+                    self.assertTrue(torch.all(buf.topk_idx[live_tokens:] == -1))
+                    self.assertTrue(torch.all(buf.topk_weights[live_tokens:] == 0))
+                    torch.testing.assert_close(
+                        output[:live_tokens], hidden[:live_tokens]
+                    )
+                    self.assertTrue(torch.all(output[live_tokens:] == 0))
 
     def test_mxf4_buffer_uses_typed_api(self):
         deep_gemm = self.deep_gemm

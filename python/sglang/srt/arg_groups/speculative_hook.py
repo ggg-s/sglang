@@ -484,8 +484,23 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda"):
         raise ValueError("DFLY speculative decoding requires CUDA.")
-    if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
-        raise ValueError("DFLY does not support DP attention, PP or CP.")
+    if attn_dp_enabled_of(cfg) or cfg.pp_size != 1:
+        raise ValueError("DFLY does not support DP attention or PP.")
+    if cfg.attn_cp_size != 1 and not (
+        cfg.disaggregation_mode == "prefill"
+        and cfg.enable_cp_tp_group_sharing
+        and (
+            (cfg.ep_size == 1 and cfg.moe_a2a_backend == "none")
+            or (
+                cfg.moe_a2a_backend == "megamoe"
+                and cfg.ep_size == cfg.attn_cp_size == cfg.tp_size
+            )
+        )
+    ):
+        raise ValueError(
+            "DFLY context parallelism requires PD prefill with CP-TP group sharing, "
+            "and either EP=1 with --moe-a2a-backend none or MegaMoE with EP=CP=TP."
+        )
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
     if cfg.speculative_draft_attention_backend is not None:

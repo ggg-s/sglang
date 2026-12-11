@@ -207,6 +207,7 @@ def run_sm90_fi_nvfp4_mega_routed(
     hidden_size: int,
     top_k: int,
     routed_scaling_factor: float,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     import deep_gemm
     import flashinfer.megamoe as fm
@@ -218,6 +219,12 @@ def run_sm90_fi_nvfp4_mega_routed(
     x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
     ids = topk_ids.to(torch.int32)
     weights = topk_weights.to(torch.float32)
+    if num_token_non_padded is not None:
+        # PCP inputs have the same physical row count on every EP rank. Keep
+        # that launch size and mask this rank's live padding, including on replay.
+        padded = torch.arange(num_tokens, device=ids.device) >= num_token_non_padded
+        ids = ids.masked_fill(padded[:, None], -1)
+        weights = weights.masked_fill(padded[:, None], 0)
     if m > num_tokens:
         # Padded rows route nowhere (-1) and carry zero weight; FlashInfer masks -1 routes.
         pad_x = x.new_zeros((m, hidden_size))
