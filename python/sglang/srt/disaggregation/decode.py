@@ -2985,6 +2985,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         the ``[prefix_len, total_prefix_len)`` gap is filled later by HiCache
         loadback.
         """
+        # A redundant verify for a finished request can still be committing
+        # to our new slot. Deferred publish follows the allocation stream,
+        # while direct receives and restores fence the forward stream.
+        done = getattr(self.scheduler, "dfly_kda_commit_done", None)
+        if done is not None:
+            self.scheduler.schedule_stream.wait_event(done)
+            self.scheduler.forward_stream.wait_event(done)
         if prefix_len is None:
             prefix_len = 0
         if total_prefix_len is None:

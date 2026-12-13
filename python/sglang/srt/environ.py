@@ -1953,6 +1953,8 @@ class Envs:
     SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Overlap the previous verify's KDA commit with the next DFly2 draft.
+    SGLANG_OPT_DFLY_KDA_COMMIT_OVERLAP = EnvBool(False)
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

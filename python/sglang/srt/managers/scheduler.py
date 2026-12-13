@@ -534,6 +534,7 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    dfly_kda_commit_done: Optional[torch.cuda.Event] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -1141,6 +1142,8 @@ class Scheduler(
 
         DraftWorkerClass = self.spec_algorithm.create_worker(self.server_args)
         self.draft_worker = DraftWorkerClass(**draft_worker_kwargs)
+        if self.spec_algorithm.is_dfly():
+            self.dfly_kda_commit_done = self.draft_worker.kda_commit_done
 
         if self.spec_algorithm.is_ngram():
             from sglang.srt.speculative.external_corpus_manager import (
@@ -2231,6 +2234,8 @@ class Scheduler(
         after its shared reads; an in_place pause can leave one reading the weights."""
         if self.enable_overlap or get_parallel().pp_size > 1:
             self.schedule_stream.wait_stream(self.forward_stream)
+            if self.dfly_kda_commit_done is not None:
+                self.schedule_stream.wait_event(self.dfly_kda_commit_done)
 
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
@@ -5341,6 +5346,9 @@ class Scheduler(
         if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            if self.dfly_kda_commit_done is not None:
+                # Retraction can back up or recycle the in-flight state.
+                self.schedule_stream.wait_event(self.dfly_kda_commit_done)
             if self.decode_offload_manager is not None:
                 # Pending offload copies may still read the device KV that retraction frees.
                 self.decode_offload_manager.drain_before_retraction()

@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import (
@@ -32,13 +33,16 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
 )
+from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.model_loader import get_model as load_srt_model
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
+    get_stream,
 )
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
@@ -73,6 +77,9 @@ logger = logging.getLogger(__name__)
 class DFlyWorkerV2(BaseSpecWorker):
     """DFly2 block drafting with GLM-5.3-Flash target KV and sparse indices."""
 
+    kda_commit_done: Optional[torch.cuda.Event] = None
+    _kda_commit_stream: Optional[torch.cuda.Stream] = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -105,6 +112,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         else:
             self.dfly = self._load_dfly_model(draft_model_config)
             self.dfly_config = self.dfly.dfly_config
+            if envs.SGLANG_OPT_DFLY_KDA_COMMIT_OVERLAP.get():
+                self._init_kda_commit_overlap()
         if self.block_size != self.dfly_config.block_size:
             raise ValueError(
                 f"DFly draft ({self.dfly_config.block_size}) and verify "
@@ -118,6 +127,33 @@ class DFlyWorkerV2(BaseSpecWorker):
         self._max_rows = self._max_verify_rows()
         self._topk_capture = self._alloc_topk_capture()
         self.state: Optional[DFlyRequestState] = None
+
+    def _init_kda_commit_overlap(self) -> None:
+        if not hasattr(self.dfly, "kda_commit_done"):
+            logger.warning("DFLY KDA commit stays serial: draft has no verify fence.")
+            return
+        # As with DFLASH's auxiliary stream, result retirement must wait on
+        # copy_done, and pages must not migrate outside that lifetime.
+        if (
+            get_schedule().disable_overlap_schedule
+            or get_memory().enable_unified_memory
+            or get_memory().enable_hierarchical_cache
+        ):
+            logger.warning(
+                "DFLY KDA commit stays serial: overlap requires the overlap "
+                "scheduler without unified memory or HiCache."
+            )
+            return
+        done = make_external_event(torch.cuda)
+        if done is None:
+            logger.warning("DFLY KDA commit stays serial: no external CUDA events.")
+            return
+        self._kda_commit_stream = get_stream("dfly_kda_commit")
+        # Initialize before warmup/capture. Every graph bucket waits on the
+        # same event, which is re-recorded after each real verify commit.
+        done.record(self._kda_commit_stream)
+        self.kda_commit_done = self.dfly.kda_commit_done = done
+        logger.info("DFLY KDA commit overlap enabled (wait after draft, before verify)")
 
     def _load_draft_model_config(self) -> ModelConfig:
         draft_path = get_spec().speculative_draft_model_path
@@ -269,7 +305,13 @@ class DFlyWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
-        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        extend = batch.forward_mode.is_extend() or batch.is_extend_in_batch
+        if self.kda_commit_done is not None and (
+            extend or batch.forward_mode.is_idle()
+        ):
+            # Non-verify steps bypass the wait in the draft graph.
+            self.kda_commit_done.wait()
+        if extend:
             return self._forward_prefill(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(on_publish)
@@ -478,10 +520,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             logits_output=logits_output,
         )
         if isinstance(self.model_runner.attn_backend, HybridLinearAttnBackend):
-            chain = torch.arange(bs * width, dtype=torch.int32, device=self.device)
-            commit_mamba_states_after_verify(
-                self.target_worker, batch, commit_lens, chain.view(bs, width), width
-            )
+            self._commit_kda(batch, commit_lens)
         source_rows = torch.arange(
             bs, device=self.device, dtype=torch.int64
         ) * width + num_correct_drafts.to(torch.int64)
@@ -493,6 +532,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             next_token_ids=out_tokens.reshape(-1),
             accept_lens=commit_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            side_stream_done=self.kda_commit_done,
             next_draft_input=make_draft_input_v2(
                 bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens
             ),
@@ -501,6 +541,43 @@ class DFlyWorkerV2(BaseSpecWorker):
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )
+
+    def _commit_kda(self, batch: ScheduleBatch, commit_lens: torch.Tensor) -> None:
+        bs, width = commit_lens.numel(), self.block_size
+        stream = self._kda_commit_stream
+        if stream is None:
+            chain = torch.arange(bs * width, dtype=torch.int32, device=self.device)
+            commit_mamba_states_after_verify(
+                self.target_worker, batch, commit_lens, chain.view(bs, width), width
+            )
+            return
+
+        # The next graph's metadata preparation can overwrite these views
+        # *before* its draft. Snapshot the verify's working, track and ring
+        # rows on the forward stream, never look up a live request table.
+        slots = self.model_runner.attn_backend.forward_state_slots(
+            bs, batch.mamba_track_indices
+        )
+        slots = ForwardStateSlots(
+            slots.working.clone(),
+            None if slots.track is None else slots.track.clone(),
+            None if slots.ring is None else slots.ring.clone(),
+        )
+        stream.wait_stream(torch.cuda.current_stream())
+        record_stream_each(
+            (*slots, commit_lens, batch.seq_lens, batch.req_pool_indices), stream
+        )
+        with torch.cuda.stream(stream):
+            chain = torch.arange(bs * width, dtype=torch.int32, device=self.device)
+            commit_mamba_states_after_verify(
+                self.target_worker,
+                batch,
+                commit_lens,
+                chain.view(bs, width),
+                width,
+                state_slots=slots,
+            )
+            self.kda_commit_done.record()
 
     def _prepare_verify(
         self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2

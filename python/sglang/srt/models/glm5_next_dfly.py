@@ -364,6 +364,8 @@ class GLM53DFlyCorrection(nn.Module):
 class DFlyGlm53DraftModel(nn.Module):
     """NoPE MLA drafter that shares the target's paged KPool4 selections."""
 
+    kda_commit_done: torch.cuda.Event | None = None
+
     def __init__(self, config, quant_config=None, prefix="", *, draft_model_idx=None):
         super().__init__()
         if draft_model_idx not in (None, 0):
@@ -475,7 +477,15 @@ class DFlyGlm53DraftModel(nn.Module):
                 ids[:, slot].copy_(token)
                 if slot + 1 < width:
                     previous_embed = self.embed_tokens(token)
+        self._finish_draft(input_ids)
+
+    def _finish_draft(self, input_ids: torch.Tensor) -> None:
         self.candidates_out[: input_ids.numel()].copy_(input_ids)
+        # Draft reads MLA KV and DFly state only. The target that follows
+        # reads KDA state and reuses verify scratch. Capture this external
+        # wait unconditionally when enabled, including the first graph replay.
+        if self.kda_commit_done is not None:
+            self.kda_commit_done.wait()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
