@@ -1,23 +1,28 @@
 diff --git a/benchmarks/bench_megamoe_nvfp4_split_compact.py b/benchmarks/bench_megamoe_nvfp4_split_compact.py
 new file mode 100644
-index 0000000..678aa7f
+index 0000000..ae5cade
 --- /dev/null
 +++ b/benchmarks/bench_megamoe_nvfp4_split_compact.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,205 @@
 +"""Compare Hopper NVFP4 split layouts for GLM-5.3-Flash EP4 shapes.
 +
 +Run on four idle NVLink-connected Hopper GPUs:
 +    torchrun --standalone --nproc-per-node=4 \
 +        benchmarks/bench_megamoe_nvfp4_split_compact.py
++
++Repeat with FLASHINFER_MEGAMOE_SM90_NVFP4_SPLIT_LOCAL_A=1 in a fresh
++process. Compare output_sha256_by_rank for identical token lists and seeds.
 +"""
 +
 +import argparse
++import hashlib
 +import json
 +import os
 +
 +import torch
 +import torch.distributed as dist
 +
++from flashinfer.jit.megamoe import _SPLIT_LOCAL_A
 +from flashinfer.megamoe import (
 +    MegaMoESymmBuffer,
 +    nvfp4_mega_moe,
@@ -170,12 +175,21 @@ index 0000000..678aa7f
 +    )
 +    all_ranks = [torch.empty_like(per_rank) for _ in range(dist.get_world_size())]
 +    dist.all_gather(all_ranks, per_rank)
++    # Compare separate A/B runs without transferring any results during timing.
++    hashes = {
++        m: hashlib.sha256(result.cpu().numpy().tobytes()).hexdigest()
++        for m, result in reference.items()
++    }
++    hashes_by_rank = [None] * dist.get_world_size()
++    dist.all_gather_object(hashes_by_rank, hashes)
 +    if rank == 0:
 +        print(
 +            json.dumps(
 +                {
 +                    "gpu": torch.cuda.get_device_name(device),
 +                    "ep": dist.get_world_size(),
++                    "split_l1_a_sfa": "local" if _SPLIT_LOCAL_A else "multicast",
++                    "output_sha256_by_rank": hashes_by_rank,
 +                    "weight_bytes_per_layer_rank": resident,
 +                    "torch_allocated_bytes_per_layer_by_rank": [
 +                        dict(zip(("padded", "compact"), counts.tolist()))
@@ -236,7 +250,7 @@ index 354b45f..c832b63 100644
    const layout::SymBuffer<cfg::kNumRanks> sym_buffer(sym_buffer_ptrs,
                                                       static_cast<uint32_t>(rank_idx));
 diff --git a/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja b/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
-index d0cd005..3799799 100644
+index d0cd005..4d2f266 100644
 --- a/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
 +++ b/csrc/megamoe/megamoe_sm90_nvfp4_split_config.jinja
 @@ -38,7 +38,7 @@ constexpr uint32_t kL2SmemSize  = {{ l2_smem_size }};
@@ -254,7 +268,7 @@ index d0cd005..3799799 100644
      /* kL2ArrivalCounterRequested */ {{ 'true' if l2_arrival_counter else 'false' }},
 -    /* kDispatchDequantRequested   */ {{ 'true' if dispatch_dequant else 'false' }}>;
 +    /* kDispatchDequantRequested   */ {{ 'true' if dispatch_dequant else 'false' }},
-+    kCompactWeights>;
++    kCompactWeights, /* kLocalA */ {{ 'true' if local_a else 'false' }}>;
 
  constexpr auto kL2Kernel = &sm90_nvfp4_mega_moe_split_l2_impl<
      kNumMaxTokensPerRank, kHidden, kIntermediateHidden, kNumExperts, kNumTopk,
@@ -264,10 +278,20 @@ index d0cd005..3799799 100644
 
  }  // namespace flashinfer::megamoe::config
 diff --git a/flashinfer/jit/megamoe.py b/flashinfer/jit/megamoe.py
-index ce03236..cd41f3f 100644
+index ce03236..e8d4516 100644
 --- a/flashinfer/jit/megamoe.py
 +++ b/flashinfer/jit/megamoe.py
-@@ -217,6 +217,7 @@ def get_megamoe_sm90_nvfp4_split_uri(
+@@ -14,6 +14,9 @@ import jinja2
+ from . import env as jit_env
+ from .core import JitSpec, gen_jit_spec, write_if_different
+
++# Freeze the split-L1 load policy before prewarm, module caching and graph capture.
++_SPLIT_LOCAL_A = os.environ.get("FLASHINFER_MEGAMOE_SM90_NVFP4_SPLIT_LOCAL_A", "0") == "1"
++
+
+ def _csrc_dir() -> Path:
+     installed = jit_env.FLASHINFER_CSRC_DIR / "megamoe"
+@@ -217,6 +220,7 @@ def get_megamoe_sm90_nvfp4_split_uri(
      intermediate_hidden,
      activation_clamp,
      fast_math,
@@ -275,15 +299,16 @@ index ce03236..cd41f3f 100644
  ) -> str:
      return (
          "megamoe_sm90_nvfp4_split_"
-@@ -235,6 +236,7 @@ def get_megamoe_sm90_nvfp4_split_uri(
+@@ -235,6 +239,8 @@ def get_megamoe_sm90_nvfp4_split_uri(
          + ("_l2ac" if plan.l2_arrival_counter else "")
          + f"_clamp{activation_clamp:g}"
          + ("_fm" if fast_math else "")
 +        + ("_compact_weights" if compact_weights else "")
++        + ("_local_a" if _SPLIT_LOCAL_A else "")
      )
 
 
-@@ -249,6 +251,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+@@ -249,6 +255,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
      intermediate_hidden,
      activation_clamp,
      fast_math,
@@ -291,7 +316,7 @@ index ce03236..cd41f3f 100644
  ) -> JitSpec:
      uri = get_megamoe_sm90_nvfp4_split_uri(
          plan,
-@@ -261,6 +264,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+@@ -261,6 +268,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
          intermediate_hidden,
          activation_clamp,
          fast_math,
@@ -299,11 +324,12 @@ index ce03236..cd41f3f 100644
      )
      # Split kFastMath selects source intrinsics; retain denormals in this family.
      return _gen_fp4_module(
-@@ -286,6 +290,7 @@ def gen_megamoe_sm90_nvfp4_split_module(
+@@ -286,6 +294,8 @@ def gen_megamoe_sm90_nvfp4_split_module(
              l2_arrival_counter=plan.l2_arrival_counter,
              activation_clamp=activation_clamp,
              fast_math=fast_math,
 +            compact_weights=compact_weights,
++            local_a=_SPLIT_LOCAL_A,
          ),
          False,
      )
@@ -596,7 +622,7 @@ index 0000000..eead1ea
 +
 +}  // namespace flashinfer::megamoe::nvfp4
 diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
-index 4287840..860a376 100644
+index 4287840..abee7c3 100644
 --- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
 +++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe.cuh
 @@ -54,7 +54,8 @@ template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediat
@@ -605,7 +631,7 @@ index 4287840..860a376 100644
            uint32_t kNumSMs, uint32_t kNumRanks, float kActivationClamp, bool kFastMath,
 -          bool kL2ArrivalCounterRequested = false, bool kDispatchDequantRequested = false>
 +          bool kL2ArrivalCounterRequested = false, bool kDispatchDequantRequested = false,
-+          bool kCompactWeights = false>
++          bool kCompactWeights = false, bool kLocalA = false>
  CUTLASS_GLOBAL __launch_bounds__(512, 1) void sm90_nvfp4_mega_moe_split_l1_impl(
      int* cumulative_local_expert_recv_stats, const uint32_t num_tokens,
      const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
@@ -673,9 +699,20 @@ index c5bcc6d..b5af640 100644
    uint8_t* __restrict__ fp8_dst0 = smem_b + row0 * 128;
    uint8_t* __restrict__ fp8_dst1 = smem_b + row1 * 128;
 diff --git a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
-index 244cf53..1249299 100644
+index 244cf53..78fb2be 100644
 --- a/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
 +++ b/include/flashinfer/megamoe/sm90_nvfp4_mega_moe_split_l1_body.inl
+@@ -125,8 +125,8 @@ using L1WGMMARS = typename mma::sm90::FP8RSMMASelector<128>::type;
+ static_assert(L1WGMMA::M == 64 and L1WGMMA::N == WG_BLOCK_N and L1WGMMA::K == 32,
+               "Unexpected WGMMA shape");
+
+-// A is always CTA-local.  When kClusterSize=2 the scheduler pairs adjacent
+-// M blocks with identical expert/N/K coordinates so the B TMA can multicast.
++// Paired N tiles share A/SFA. Each CTA receives a full tile in either mode.
++constexpr uint32_t kAMulticastCount = kLocalA ? 1u : kClusterSize;
+ constexpr uint32_t LOAD_BLOCK_M = 128;
+ constexpr uint32_t LOAD_BLOCK_N = 128;
+ constexpr uint32_t kSwizzleAMode = 128;
 @@ -153,18 +153,12 @@ constexpr uint32_t SMEM_SEND_BUFFER_SIZE = math::constexpr_align(
  constexpr uint32_t SMEM_NVFP4_LUT_SIZE =
      math::constexpr_align<uint32_t>(128u * sizeof(uint2), kSharedMemoryAlignment);
@@ -700,7 +737,17 @@ index 244cf53..1249299 100644
  constexpr uint32_t SMEM_B_SIZE_PER_STAGE =
      kRSSwapAB ? SMEM_B_LOAD_SIZE_PER_STAGE : LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
  // Keep a two-slot SFA stage allocation so the six-stage ring retains its
-@@ -340,25 +334,25 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
+@@ -273,8 +267,7 @@ if (warp_idx == 0) {
+       // cp.async.bulk and counted as B-loader transaction bytes, so
+       // it does not need a separate producer arrival.
+       full_barriers[i]->init(2);
+-      // With cluster multicast the leader CTA's TMA warp waits on peer
+-      // empty barriers too, so every math warp releases both CTAs.
++      // Keep the two-CTA stage release protocol even with local A/SFA loads.
+       empty_barriers[i]->init(kClusterSize * kNumEpilogueWarpgroups);
+     }
+ #pragma unroll
+@@ -340,25 +333,25 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
        const uint32_t dequant_tid = non_epilogue_thread_idx - 64u;
        if constexpr (kDequantHalfStream == 0) {
          flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
@@ -735,7 +782,7 @@ index 244cf53..1249299 100644
              reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut,
              kDequantHalfReadyOdd0, kDequantHalfReadyOdd1, kDequantHalfReadyThreads);
        }
-@@ -367,28 +361,28 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
+@@ -367,28 +360,28 @@ const auto dequant_loaded_b_stage = [&](const uint32_t& s, const uint32_t& p,
      full_barriers[s]->wait(p);
      const uint32_t dequant_tid = non_epilogue_thread_idx - 64u;
      if constexpr (kDequantHalfStream == 0) {
@@ -773,7 +820,7 @@ index 244cf53..1249299 100644
            reinterpret_cast<uint8_t*>(smem_b[s]), dequant_tid, smem_nvfp4_lut,
            kDequantHalfReadyEven0, kDequantHalfReadyEven1, kDequantHalfReadyThreads);
      }
-@@ -616,25 +610,25 @@ if (warp_idx < kNumDispatchWarps) {
+@@ -616,25 +609,25 @@ if (warp_idx < kNumDispatchWarps) {
            full_barriers[stage_idx]->wait(phase);
            if constexpr (kDequantHalfStream == 0) {
              flashinfer::megamoe::nvfp4::dequant_smem_b_inplace_two_rows_mode2_lop3<
@@ -808,7 +855,29 @@ index 244cf53..1249299 100644
                  reinterpret_cast<uint8_t*>(smem_b[stage_idx]), dequant_tid, smem_nvfp4_lut,
                  kDequantHalfReadyEven0, kDequantHalfReadyEven1, kDequantHalfReadyThreads);
            }
-@@ -714,15 +708,14 @@ if (warp_idx < kNumDispatchWarps) {
+@@ -679,17 +672,17 @@ if (warp_idx < kNumDispatchWarps) {
+           const uint32_t m_idx = pool_block_idx * BLOCK_M;
+           const uint32_t k_idx = k_block_idx * BLOCK_K;
+
+-          // Paired N CTAs share the same M/K coordinates, so the
+-          // cluster leader multicasts A and SFA to both CTAs.
++          // Count 1 issues a local TMA in each CTA. The expected bytes per
++          // CTA are identical to a single multicast from the cluster leader.
+           tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+               tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx], k_idx, m_idx,
+-              kClusterSize);
++              kAMulticastCount);
+
+           // TMA load SFA
+
+           // L1 SFA per-128: load (BLOCK_M, 1) at K=k_block_idx
+           tma::copy<BLOCK_M, 1, 0, float>(tensor_map_sfa_ptr, full_barriers[stage_idx],
+-                                          smem_sfa[stage_idx], m_idx, k_block_idx, kClusterSize);
++                                          smem_sfa[stage_idx], m_idx, k_block_idx, kAMulticastCount);
+           full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_A_SIZE_PER_STAGE +
+                                                          BLOCK_M * sizeof(float));
+
+@@ -714,15 +707,14 @@ if (warp_idx < kNumDispatchWarps) {
      for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
        empty_barriers[stage_idx]->wait(phase ^ 1);
 
@@ -829,7 +898,7 @@ index 244cf53..1249299 100644
          full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_B_LOAD_SIZE_PER_STAGE);
        }
        __syncwarp();
-@@ -1010,23 +1003,25 @@ if (warp_idx < kNumDispatchWarps) {
+@@ -1010,23 +1002,25 @@ if (warp_idx < kNumDispatchWarps) {
 
          const auto* packed_base = reinterpret_cast<const uint8_t*>(smem_b[stage_idx]);
  #if FI_MEGAMOE_NVFP4_L1_RS_DEBUG_DECODE
@@ -864,7 +933,7 @@ index 244cf53..1249299 100644
            const uint32_t sw_r0 = s < 2 ? scale_words_r0.x : scale_words_r0.y;
            const uint32_t sw_r8 = s < 2 ? scale_words_r8.x : scale_words_r8.y;
            flashinfer::megamoe::nvfp4::dequant_mode2_lop3_rs_word_pair_noshfl(
-@@ -1036,7 +1031,8 @@ if (warp_idx < kNumDispatchWarps) {
+@@ -1036,7 +1030,8 @@ if (warp_idx < kNumDispatchWarps) {
                smem_nvfp4_lut[(sw_r8 >> ((s & 1u) * 16u)) & 0x7fu],
                smem_nvfp4_lut[(sw_r8 >> ((s & 1u) * 16u + 8u)) & 0x7fu], keep_hi, a);
  #else
