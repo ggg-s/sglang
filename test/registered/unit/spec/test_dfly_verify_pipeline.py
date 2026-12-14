@@ -7,6 +7,7 @@ import torch
 from sglang.srt.arg_groups import cp_tp_group_sharing_hook, speculative_hook
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import _a2a_ep_size, run_post_process_pass
+from sglang.srt.layers import logits_processor
 from sglang.srt.layers.attention.dsa import kpool_prefill_cuda_graph
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
@@ -499,7 +500,168 @@ class TestDFlyPDSeed(CustomTestCase):
         )
 
 
-def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):
+def _tp_verify_worker():
+    worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
+    lp = object.__new__(logits_processor.LogitsProcessor)
+    torch.nn.Module.__init__(lp)
+    lp.do_tensor_parallel_all_gather = True
+    lp.use_attn_tp_group = False
+    lp.do_tensor_parallel_all_gather_dp_attn = False
+    lp.use_tp_lm_head_all_to_all = False
+    lp.defer_verify_gather = lp.defer_plain_gather = False
+    lp.final_logit_softcapping = None
+    lp.vocab_size = 15
+    worker.model_runner = SimpleNamespace(model=SimpleNamespace(logits_processor=lp))
+    worker._tp_sync = Mock()
+    return worker, lp
+
+
+def test_dfly_sharded_greedy_tp4_matches_full_accept(monkeypatch):
+    """Two B6 requests, a rank tie, a padded vocab column and a partial accept."""
+    worker, lp = _tp_verify_worker()
+    worker._init_sharded_greedy_logits()
+    assert lp.defer_verify_gather and lp.defer_plain_gather
+    candidates = torch.tensor([[0, 4, 7, 8, 2, 3], [5, 14, 1, 6, 7, 8]])
+    scores = torch.zeros(12, 16)
+    scores[torch.arange(12), [4, 7, 8, 2, 3, 13, 14, 1, 9, 7, 8, 9]] = 1
+    scores[0, 12] = 1
+    scores[:, 15] = 100  # padding must never win
+    full = scores[:, : lp.vocab_size]
+    shards = scores.chunk(4, dim=1)
+    info = SimpleNamespace(is_all_greedy=True, sampling_mask_batch_indices=None)
+    verify = SimpleNamespace(
+        batch=SimpleNamespace(return_logprob=False, sampling_info=info),
+        route=SimpleNamespace(adjusts_logits=False),
+    )
+    expected = worker._accept(info, None, candidates, full)
+    assert expected[0].tolist() == [5, 2]
+    assert expected[1].tolist() == [13, 9]
+
+    def local_max(logits, softcap, valid, offset):
+        values, ids = logits[:, :valid].max(dim=1)
+        return torch.stack((values, ids + offset), dim=1)
+
+    def gather(dst, local):
+        assert local.shape == (12, 2)
+        peers = dst.view(4, 12, 2)
+        for rank, shard in enumerate(shards):
+            peers[rank].copy_(local_max(shard, None, 4 if rank < 3 else 3, rank * 4))
+        torch.testing.assert_close(local, peers[group.rank_in_group])
+
+    group = SimpleNamespace(world_size=4, all_gather_into_tensor=gather)
+    monkeypatch.setattr(logits_processor, "softcap_row_argmax", local_max)
+    monkeypatch.setattr(
+        logits_processor, "get_parallel", lambda: SimpleNamespace(tp_group=group)
+    )
+    for rank, shard in enumerate(shards):
+        group.rank_in_group = rank
+        output = SimpleNamespace(next_token_logits=shard)
+        predictions = worker._resolve_verify_logits(verify, output)
+        assert output.next_token_logits is None
+        torch.testing.assert_close(predictions, full.argmax(dim=-1))
+        actual = worker._accept_greedy(candidates, predictions)
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("reason", ["sample", "mask", "adjust", "logprob"])
+def test_dfly_sharded_verify_restores_full_logits(reason):
+    worker, lp = _tp_verify_worker()
+    worker._init_sharded_greedy_logits()
+    info = SimpleNamespace(
+        is_all_greedy=reason != "sample",
+        sampling_mask_batch_indices=torch.tensor([0]) if reason == "mask" else None,
+    )
+    verify = SimpleNamespace(
+        batch=SimpleNamespace(return_logprob=reason == "logprob", sampling_info=info),
+        route=SimpleNamespace(adjusts_logits=reason == "adjust"),
+    )
+    shard = torch.ones(6, 4, dtype=torch.bfloat16)
+    lp._logits_gatherer = Mock(return_value=shard.repeat(1, 4))
+    output = SimpleNamespace(next_token_logits=shard)
+    assert worker._resolve_verify_logits(verify, output) is None
+    lp._logits_gatherer.assert_called_once_with(shard)
+    torch.testing.assert_close(output.next_token_logits, torch.ones(6, 15))
+
+
+def test_dfly_sharded_verify_does_not_defer_tp1():
+    worker, lp = _tp_verify_worker()
+    lp.do_tensor_parallel_all_gather = False
+    worker._init_sharded_greedy_logits()
+    assert not lp.defer_verify_gather and not lp.defer_plain_gather
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_dfly_greedy_verify_commits_same_rows(monkeypatch, sharded):
+    worker, lp = _tp_verify_worker()
+    worker.device = torch.device("cpu")
+    worker.block_size = 6
+    worker.dfly = SimpleNamespace(candidates_out=torch.arange(12))
+    draft = DFlashDraftInputV2.create_idle_input(device=worker.device)
+    draft.bonus_tokens = torch.tensor([0, 6])
+    batch = SimpleNamespace(
+        spec_info=draft,
+        seq_lens=torch.tensor([100, 200]),
+        req_pool_indices=torch.tensor([2, 1]),
+        input_ids=None,
+        out_cache_loc=None,
+        has_grammar=False,
+        return_logprob=False,
+        sampling_info=SimpleNamespace(
+            is_all_greedy=True, sampling_mask_batch_indices=None
+        ),
+    )
+    predictions = torch.tensor([1, 2, 14, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    logits = torch.nn.functional.one_hot(predictions, num_classes=15).float()
+    if sharded:
+        worker._init_sharded_greedy_logits()
+        lp.deferred_argmax = Mock(return_value=predictions)
+        logits = logits[:, :4]
+    output = SimpleNamespace(next_token_logits=logits, hidden_states=None)
+    target = SimpleNamespace(
+        logits_output=output,
+        can_run_cuda_graph=True,
+        routed_experts_output=None,
+        indexer_topk_output=None,
+    )
+    step = SimpleNamespace(
+        batch=batch,
+        route=SimpleNamespace(adjusts_logits=False),
+        build_grammar_mask=Mock(),
+        adjust=Mock(return_value=(logits, batch.sampling_info)),
+        commit=Mock(),
+    )
+    worker.model_runner.attn_backend = object()
+    worker.model_runner.sampling_pipeline = SimpleNamespace(
+        plan_verify=lambda *_a, **_k: step
+    )
+    worker._target_worker = SimpleNamespace(
+        forward_batch_generation=Mock(return_value=target)
+    )
+    worker._prepare_verify = Mock(
+        return_value=SimpleNamespace(positions=torch.arange(12))
+    )
+    worker._commit_state = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(dfly_worker_v2, "make_draft_input_v2", lambda **_: None)
+
+    result = worker._forward_decode(batch, None, None)
+    assert result.accept_lens.tolist() == [3, 6]
+    assert result.new_seq_lens.tolist() == [103, 206]
+    assert result.next_token_ids[:3].tolist() == [1, 2, 14]
+    assert result.next_token_ids[6:].tolist() == [7, 8, 9, 10, 11, 12]
+    assert worker._commit_state.call_args.args[2].tolist() == [2, 11]
+    step.commit.assert_called_once()
+    if sharded:
+        step.adjust.assert_not_called()
+        lp.deferred_argmax.assert_called_once_with(logits)
+        assert output.next_token_logits is None
+    else:
+        step.adjust.assert_called_once()
+        assert output.next_token_logits is logits
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch, deferred):
     device = torch.device("cpu")
     draft_input = DFlashDraftInputV2.create_idle_input(device=device)
     draft_input.bonus_tokens = torch.tensor([1])
@@ -511,6 +673,7 @@ def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):
         out_cache_loc=None,
         sampling_info=object(),
         has_grammar=True,
+        return_logprob=False,
     )
     candidates = torch.tensor([[1, 2, 3, 4, 5, 6]])
     positions = torch.arange(11, 17)
@@ -551,7 +714,13 @@ def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):
         seen.append("accept")
         return torch.tensor([0]), torch.tensor([9])
 
-    step = SimpleNamespace(build_grammar_mask=build_mask, adjust=adjust, commit=Mock())
+    step = SimpleNamespace(
+        batch=batch,
+        route=SimpleNamespace(adjusts_logits=True),
+        build_grammar_mask=build_mask,
+        adjust=adjust,
+        commit=Mock(),
+    )
     worker = object.__new__(dfly_worker_v2.DFlyWorkerV2)
     worker.device = device
     worker.block_size = candidates.shape[1]
@@ -564,6 +733,12 @@ def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch):
         attn_backend=object(),
         sampling_pipeline=SimpleNamespace(plan_verify=Mock(return_value=step)),
     )
+    if deferred:
+        _, lp = _tp_verify_worker()
+        worker.model_runner.model = SimpleNamespace(logits_processor=lp)
+        worker._init_sharded_greedy_logits()
+        lp.finish_deferred_gather = Mock(return_value=logits)
+        logits_output.next_token_logits = logits[:, :4]
     worker._prepare_verify = Mock(return_value=SimpleNamespace(positions=positions))
     worker._commit_state = Mock()
     worker._accept = accept

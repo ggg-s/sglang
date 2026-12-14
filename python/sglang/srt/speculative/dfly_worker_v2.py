@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -44,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -79,6 +81,8 @@ class DFlyWorkerV2(BaseSpecWorker):
 
     kda_commit_done: Optional[torch.cuda.Event] = None
     _kda_commit_stream: Optional[torch.cuda.Stream] = None
+    _sharded_greedy_logits = False
+    _logged_sharded_greedy = False
 
     def __init__(
         self,
@@ -112,6 +116,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         else:
             self.dfly = self._load_dfly_model(draft_model_config)
             self.dfly_config = self.dfly.dfly_config
+            if envs.SGLANG_OPT_DFLY_SHARDED_GREEDY_LOGITS.get():
+                self._init_sharded_greedy_logits()
             if envs.SGLANG_OPT_DFLY_KDA_COMMIT_OVERLAP.get():
                 self._init_kda_commit_overlap()
         if self.block_size != self.dfly_config.block_size:
@@ -127,6 +133,24 @@ class DFlyWorkerV2(BaseSpecWorker):
         self._max_rows = self._max_verify_rows()
         self._topk_capture = self._alloc_topk_capture()
         self.state: Optional[DFlyRequestState] = None
+
+    def _init_sharded_greedy_logits(self) -> None:
+        lp = getattr(self.model_runner.model, "logits_processor", None)
+        if (
+            not isinstance(lp, LogitsProcessor)
+            or not lp.do_tensor_parallel_all_gather
+            or lp.use_attn_tp_group
+            or lp.do_tensor_parallel_all_gather_dp_attn
+            or lp.use_tp_lm_head_all_to_all
+        ):
+            logger.warning("DFLY sharded greedy verify requires a TP vocab gather.")
+            return
+        # Capture one verify graph per bucket. Resolve the shard after replay
+        # so the same graph also serves batches that require full logits.
+        lp.defer_verify_gather = True
+        lp.defer_plain_gather = True
+        self._sharded_greedy_logits = True
+        logger.info("DFLY sharded greedy verify enabled")
 
     def _init_kda_commit_overlap(self) -> None:
         if not hasattr(self.dfly, "kda_commit_done"):
@@ -464,15 +488,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
-        target_lp = getattr(self.model_runner.model, "logits_processor", None)
-        if (
-            target_lp is not None
-            and logits_output.next_token_logits is not None
-            and target_lp.is_deferred_shard(logits_output.next_token_logits)
-        ):
-            logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                logits_output.next_token_logits
-            )
+        target_predict = self._resolve_verify_logits(verify, logits_output)
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
         grammar_tree = (
             GrammarTree.from_linear_chain(candidates) if batch.has_grammar else None
@@ -482,15 +498,20 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         sampling_info = batch.sampling_info
         verify_logits = logits_output.next_token_logits
-        if sampling_info is not None:
+        if sampling_info is not None and target_predict is None:
             verify_logits, sampling_info = verify.adjust(
                 verify_logits,
                 candidates,
                 positions=verify_forward_batch.positions.view_as(candidates),
             )
-        num_correct_drafts, bonus_tokens = self._accept(
-            sampling_info, draft_input, candidates, verify_logits
-        )
+        if target_predict is None:
+            num_correct_drafts, bonus_tokens = self._accept(
+                sampling_info, draft_input, candidates, verify_logits
+            )
+        else:
+            num_correct_drafts, bonus_tokens = self._accept_greedy(
+                candidates, target_predict
+            )
         out_tokens, commit_lens = commit_accept(
             candidates, num_correct_drafts, bonus_tokens
         )
@@ -624,6 +645,41 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
+    def _resolve_verify_logits(
+        self, verify: VerifyStep, logits_output: LogitsProcessorOutput
+    ) -> Optional[torch.Tensor]:
+        """Return greedy predictions or restore full logits before sampling."""
+        lp = getattr(self.model_runner.model, "logits_processor", None)
+        logits = logits_output.next_token_logits
+        if lp is None or logits is None or not lp.is_deferred_shard(logits):
+            return None
+
+        batch = verify.batch
+        info = batch.sampling_info
+        if (
+            self._sharded_greedy_logits
+            and not batch.return_logprob
+            and not verify.route.adjusts_logits
+            and (
+                info is None
+                or (info.is_all_greedy and info.sampling_mask_batch_indices is None)
+            )
+        ):
+            target_predict = lp.deferred_argmax(logits)
+            if not self._logged_sharded_greedy:
+                logger.info(
+                    "DFLY sharded greedy verify active (rows=%d, shard=%d, vocab=%d)",
+                    logits.shape[0],
+                    logits.shape[1],
+                    lp.vocab_size,
+                )
+                self._logged_sharded_greedy = True
+            logits_output.next_token_logits = None
+            return target_predict
+
+        logits_output.next_token_logits = lp.finish_deferred_gather(logits)
+        return None
+
     def _accept(self, sampling_info, draft_input, candidates, next_token_logits):
         if sampling_info is not None and not sampling_info.is_all_greedy:
             if not is_dflash_sampling_verify_available():
@@ -642,7 +698,10 @@ class DFlyWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus_tokens)
             return num_correct_drafts, bonus_tokens
-        target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
+        return self._accept_greedy(candidates, torch.argmax(next_token_logits, dim=-1))
+
+    def _accept_greedy(self, candidates, target_predict):
+        target_predict = target_predict.view(candidates.shape)
         self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict)
         return compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict

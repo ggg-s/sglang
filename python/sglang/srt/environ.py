@@ -1955,6 +1955,8 @@ class Envs:
     )
     # Overlap the previous verify's KDA commit with the next DFly2 draft.
     SGLANG_OPT_DFLY_KDA_COMMIT_OVERLAP = EnvBool(False)
+    # Exchange per-rank maxima instead of full target logits for greedy DFly2 verify.
+    SGLANG_OPT_DFLY_SHARDED_GREEDY_LOGITS = EnvBool(False)
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
