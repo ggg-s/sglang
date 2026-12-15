@@ -298,6 +298,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
+    _dfly_dcut = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
     _target_metadata_glue = False
@@ -467,8 +468,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else (None,)
         )
 
+        self._dfly_dcut = getattr(
+            getattr(model_runner.model, "dfly", None), "dcut", None
+        )
         self.ragged_verify_mode = (
-            ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
+            (
+                ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
+                or self._dfly_dcut is not None
+            )
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
@@ -895,6 +902,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return not draft_uses_compressed_kv_attention()
 
     def _ragged_capture_slots(self, num_tokens: int) -> int:
+        if self._dfly_dcut is not None:
+            return self._dfly_dcut.capture_slots(num_tokens, self.max_bs)
         if envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get():
             return num_tokens // self.captured_req_width
         return min(num_tokens, self.max_bs)
@@ -1496,6 +1505,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
+        if self._dfly_dcut is not None and self.ragged_verify_mode:
+            self._dfly_dcut.capture_draft(self, size, forward_batch)
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext

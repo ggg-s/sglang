@@ -591,7 +591,8 @@ def test_dfly_sharded_verify_does_not_defer_tp1():
 
 
 @pytest.mark.parametrize("sharded", [False, True])
-def test_dfly_greedy_verify_commits_same_rows(monkeypatch, sharded):
+@pytest.mark.parametrize("dcut", [False, True])
+def test_dfly_greedy_verify_commits_same_rows(monkeypatch, sharded, dcut):
     worker, lp = _tp_verify_worker()
     worker.device = torch.device("cpu")
     worker.block_size = 6
@@ -611,6 +612,17 @@ def test_dfly_greedy_verify_commits_same_rows(monkeypatch, sharded):
         ),
     )
     predictions = torch.tensor([1, 2, 14, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    if dcut:
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=torch.tensor([2, 4]), graph_num_tokens=6
+        )
+        worker._dcut = Mock()
+        worker._prepare_dcut = Mock(
+            return_value=(SimpleNamespace(positions=torch.arange(6)), layout)
+        )
+        predictions = predictions[[0, 1, 6, 7, 8, 9]]
     logits = torch.nn.functional.one_hot(predictions, num_classes=15).float()
     if sharded:
         worker._init_sharded_greedy_logits()
@@ -645,16 +657,25 @@ def test_dfly_greedy_verify_commits_same_rows(monkeypatch, sharded):
     monkeypatch.setattr(dfly_worker_v2, "make_draft_input_v2", lambda **_: None)
 
     result = worker._forward_decode(batch, None, None)
-    assert result.accept_lens.tolist() == [3, 6]
-    assert result.new_seq_lens.tolist() == [103, 206]
-    assert result.next_token_ids[:3].tolist() == [1, 2, 14]
-    assert result.next_token_ids[6:].tolist() == [7, 8, 9, 10, 11, 12]
-    assert worker._commit_state.call_args.args[2].tolist() == [2, 11]
+    if dcut:
+        assert result.accept_lens.tolist() == [2, 4]
+        assert result.new_seq_lens.tolist() == [102, 204]
+        assert result.next_token_ids[:2].tolist() == [1, 2]
+        assert result.next_token_ids[6:10].tolist() == [7, 8, 9, 10]
+        assert worker._commit_state.call_args.args[2].tolist() == [1, 5]
+    else:
+        assert result.accept_lens.tolist() == [3, 6]
+        assert result.new_seq_lens.tolist() == [103, 206]
+        assert result.next_token_ids[:3].tolist() == [1, 2, 14]
+        assert result.next_token_ids[6:].tolist() == [7, 8, 9, 10, 11, 12]
+        assert worker._commit_state.call_args.args[2].tolist() == [2, 11]
     step.commit.assert_called_once()
     if sharded:
         step.adjust.assert_not_called()
         lp.deferred_argmax.assert_called_once_with(logits)
         assert output.next_token_logits is None
+    elif dcut:
+        step.adjust.assert_not_called()
     else:
         step.adjust.assert_called_once()
         assert output.next_token_logits is logits
@@ -740,6 +761,8 @@ def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch, deferred):
         lp.finish_deferred_gather = Mock(return_value=logits)
         logits_output.next_token_logits = logits[:, :4]
     worker._prepare_verify = Mock(return_value=SimpleNamespace(positions=positions))
+    worker._dcut = Mock()
+    worker._prepare_dcut = Mock()
     worker._commit_state = Mock()
     worker._accept = accept
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
@@ -750,6 +773,7 @@ def test_dfly_accept_uses_grammar_and_verify_adjustments(monkeypatch, deferred):
 
     decoded = worker._forward_decode(batch, None, barrier)
 
+    worker._prepare_dcut.assert_not_called()
     assert seen == ["grammar", "adjust", "accept"]
     barrier.assert_called_once()
     assert decoded.accept_lens.tolist() == [1]

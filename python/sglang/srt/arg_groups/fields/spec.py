@@ -86,11 +86,10 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_dspark_sps_table_path: A[
         Optional[str],
-        "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "
-        "sglang.benchmark.dspark_sps_profiler, consumed by the ragged-verify "
-        "scheduler (cap-accept / compact). Omit for an uninitialized flat "
-        "constant-SPS table: the budget degenerates to verify-all (zero throughput "
-        "gain by itself).",
+        "Path to a pre-profiled SPS cost table (JSON). DSPARK supports offline "
+        "profiling with sglang.benchmark.dspark_sps_profiler and defaults to "
+        "a flat table (verify all). With SGLANG_DFLY_DCUT=auto, supplying a "
+        "matching table skips DFLY startup profiling.",
     ] = None
     speculative_dspark_confidence_sts_path: A[
         Optional[str],

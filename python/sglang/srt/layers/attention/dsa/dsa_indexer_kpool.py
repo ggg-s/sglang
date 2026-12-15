@@ -135,6 +135,30 @@ def _mqa_logits_row_chunks(
     )
 
 
+def _kpool_verify_rows(layout, width, out_cache_loc, num_rows):
+    """Bridge packed DFly verify rows and the fixed-width KPool write plan.
+
+    Use device indptrs on every replay. A graph tier can contain dummy requests
+    or padding on the last request. Cache location zero is the padding sink.
+    """
+    from sglang.srt.layers.attention.linear.kda_backend import (
+        ragged_verify_dense_scatter_indices,
+    )
+
+    dense = ragged_verify_dense_scatter_indices(
+        query_start_loc=layout.qo_indptr_device,
+        seq_len=num_rows,
+        draft_token_num=width,
+    )
+    cols = torch.arange(width, device=out_cache_loc.device)
+    packed = layout.extend_start_loc[:, None] + cols
+    valid = (cols < layout.verify_lens[:, None]) & (packed < num_rows)
+    packed = packed.masked_fill(~valid, 0).flatten()
+    loc = out_cache_loc.index_select(0, packed).masked_fill(~valid.flatten(), 0)
+    live = (loc.view(-1, width) != 0).sum(1, dtype=torch.int32)
+    return packed, dense.clamp_max(packed.numel() - 1), loc, live
+
+
 class IndexerKPool(MultiPlatformOp):
     def __init__(
         self,
@@ -1565,6 +1589,21 @@ class IndexerKPool(MultiPlatformOp):
         plan = metadata.attn_metadata.kpool_write_plan
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
+        out_cache_loc = forward_batch.out_cache_loc
+        effective_n = plan.effective_n_per_batch
+        dense_rows = None
+        if forward_batch.ragged_verify_layout is not None:
+            # Only this indexer uses the rectangular plan. The TileLang MLA,
+            # KDA, MoE and logits paths all run on the packed target rows.
+            packed, dense_rows, out_cache_loc, effective_n = _kpool_verify_rows(
+                forward_batch.ragged_verify_layout,
+                num_draft_tokens,
+                out_cache_loc,
+                x.shape[0],
+            )
+            x = x.index_select(0, packed)
+            q_lora = q_lora.index_select(0, packed)
+            positions = positions.index_select(0, packed)
 
         query, key, gate_score_maybe, head_weights = self._get_q_k_bf16(
             q_lora,
@@ -1605,10 +1644,10 @@ class IndexerKPool(MultiPlatformOp):
                 write_start=plan.write_start,
                 tail_logical_start=plan.tail_logical_start,
                 write_loc=plan.write_loc,
-                out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
+                out_cache_loc=out_cache_loc[:num_write_tokens],
                 num_draft_tokens=num_draft_tokens,
                 round_scale=self.scale_fmt is not None,
-                effective_n_per_batch=plan.effective_n_per_batch,
+                effective_n_per_batch=effective_n,
             )
 
         if enable_dual_stream:
@@ -1631,7 +1670,10 @@ class IndexerKPool(MultiPlatformOp):
 
         if not return_indices:
             return None
-        return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
+        topk = self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
+        if dense_rows is not None:
+            topk = topk.index_select(0, dense_rows)
+        return topk
 
     def _capture_dfly_prefill_topk(
         self, topk_indices: torch.Tensor, forward_batch: ForwardBatch

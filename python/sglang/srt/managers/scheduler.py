@@ -1270,6 +1270,11 @@ class Scheduler(
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()
 
+        # D-Cut times captured forwards with the final weights and KV pool.
+        if self.spec_algorithm.is_dfly() and self.draft_worker is not None:
+            with device_module.stream(forward_stream):
+                self.draft_worker.profile_dcut()
+
         # Adaptive/speculative graphs and post-capture KV sizing can consume
         # the headroom seen by the initial DeepGEMM layout budget. Refresh it
         # after these allocations, before elastic EP rejoins healthy ranks

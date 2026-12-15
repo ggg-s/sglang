@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from itertools import accumulate
 from typing import Optional
 
@@ -30,7 +31,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
 )
@@ -57,6 +58,7 @@ from sglang.srt.speculative.dflash_utils import (
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.speculative.dfly_dcut import DFlyDCut, unpack_predictions
 from sglang.srt.speculative.dfly_utils import (
     DFlyPDSeed,
     DFlyRequestState,
@@ -83,6 +85,7 @@ class DFlyWorkerV2(BaseSpecWorker):
     _kda_commit_stream: Optional[torch.cuda.Stream] = None
     _sharded_greedy_logits = False
     _logged_sharded_greedy = False
+    _dcut: Optional[DFlyDCut] = None
 
     def __init__(
         self,
@@ -116,6 +119,13 @@ class DFlyWorkerV2(BaseSpecWorker):
         else:
             self.dfly = self._load_dfly_model(draft_model_config)
             self.dfly_config = self.dfly.dfly_config
+            dcut = envs.SGLANG_DFLY_DCUT.get()
+            if dcut != "0":
+                self._dcut = DFlyDCut(
+                    dcut, self.block_size, get_spec().speculative_dspark_sps_table_path
+                )
+                self.dfly.dcut = self._dcut
+                logger.info("DFLY D-Cut enabled (%s), greedy verification only", dcut)
             if envs.SGLANG_OPT_DFLY_SHARDED_GREEDY_LOGITS.get():
                 self._init_sharded_greedy_logits()
             if envs.SGLANG_OPT_DFLY_KDA_COMMIT_OVERLAP.get():
@@ -311,6 +321,23 @@ class DFlyWorkerV2(BaseSpecWorker):
         # DFly indexes the KV pool directly. Only accept backend pairs whose
         # fused KPool output contains physical slots in both prefill and verify.
         impls = (sparse.dsa_prefill_impl, sparse.dsa_decode_impl)
+        if self._dcut is not None:
+            parallel = get_parallel()
+            if (
+                impls != ("tilelang", "tilelang")
+                or sparse.dsa_index_kpool <= 1
+                or parallel.attn_dp_enabled
+                or parallel.attn_cp_size != 1
+                or parallel.pp_size != 1
+                or not backend.linear_attn_backend.supports_ragged_verify_graph
+                or envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get()
+            ):
+                raise ValueError(
+                    "DFLY D-Cut requires TileLang KPool, ragged KDA and TP-only decode"
+                )
+            # Only this physical-index, unsharded KPool path translates the
+            # ragged layout to the rectangular DSA indexer plan.
+            sparse.supports_ragged_verify_graph = True
         if impls == ("trtllm", "trtllm"):
             return
         if impls == ("tilelang", "tilelang") and (
@@ -465,6 +492,169 @@ class DFlyWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
+    @torch.no_grad()
+    def profile_dcut(self):
+        cut = self._dcut
+        if (
+            cut is None
+            or cut.ratio is not None
+            or cut.table is not None
+            or cut.profiles
+        ):
+            return
+        # Capture and post-capture pool setup may have used different streams.
+        torch.cuda.synchronize(self.device)
+        mr = self.model_runner
+        prior_read = mr.shared_read_done_event
+        try:
+            cut.profile_startup(mr, self._dcut_probe, get_parallel().tp_group)
+        finally:
+            # The scheduler consumes this marker for real batches only.
+            mr.shared_read_done_event = prior_read
+
+    def _dcut_probe(self, bs):
+        """Time draft + packed verify + greedy acceptance without committing state."""
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
+        mr = self.model_runner
+        runner = mr.decode_cuda_graph_runner
+        width = self.block_size
+        # As in capture, request 0 maps to the zero KV and Mamba sink slots.
+        # Keep the full speculative window within the request table.
+        prefix = min(
+            2048,
+            min(mr.model_config.context_len, mr.req_to_token_pool.row_width) - width,
+        )
+        if prefix < 1:
+            raise ValueError("DFLY D-Cut profiling needs a full verify window")
+        seq_lens = torch.full((bs,), prefix, device=self.device, dtype=torch.int32)
+        ids = torch.full(
+            (bs, width),
+            self.dfly_config.mask_token_id,
+            device=self.device,
+            dtype=torch.int64,
+        )
+        ids[:, 0] = 0
+        positions = (seq_lens[:, None] + self._block_offsets).flatten()
+        dense = ForwardBatch(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            global_forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=bs,
+            input_ids=ids.flatten(),
+            req_pool_indices=torch.zeros(bs, dtype=torch.int64, device=self.device),
+            seq_lens=seq_lens,
+            orig_seq_lens=seq_lens,
+            seq_lens_cpu=torch.full(
+                (bs,), prefix + width, dtype=torch.int64, device="cpu"
+            ),
+            seq_lens_sum=bs * (prefix + width),
+            max_seq_len_host=prefix + width,
+            positions=positions,
+            out_cache_loc=torch.zeros_like(positions),
+            spec_algorithm=mr.spec_algorithm,
+            spec_info=DFlashVerifyInput(ids.flatten(), positions, width),
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            can_run_decode_cuda_graph=True,
+        )
+        mr.runner_ids.bind_runner_slots(dense)
+        budgets = self._dcut._budgets(bs, runner.capture_num_tokens)
+        probe_costs = (
+            torch.tensor(budgets, device=self.device),
+            torch.ones(len(budgets), device=self.device),
+        )
+        logger.debug("DFLY D-Cut startup probe bs=%d prefix=%d", bs, prefix)
+
+        def step(budget):
+            # The eager draft (unlisted BS) overwrites its input in place.
+            ids[:, 1:].fill_(self.dfly_config.mask_token_id)
+            window, layout, candidates = self._draft_and_pack(
+                dense, dense, budget, runner.capture_num_tokens, probe_costs=probe_costs
+            )
+            target = replace(
+                dense,
+                input_ids=window.verify_ids,
+                positions=window.positions,
+                out_cache_loc=window.verify_cache_loc,
+                spec_info=DFlashVerifyInput(
+                    window.verify_ids,
+                    window.positions,
+                    width,
+                    ragged_verify_layout=layout,
+                ),
+                ragged_verify_layout=layout,
+            )
+            mr.runner_ids.bind_runner_slots(target)
+            with forward_context(
+                ForwardContext(attn_backend=mr.attn_backend), forward_batch=target
+            ):
+                output = runner.execute(target)
+            logits = output.next_token_logits
+            lp = mr.model.logits_processor
+            if self._sharded_greedy_logits and lp.is_deferred_shard(logits):
+                predicted = lp.deferred_argmax(logits)
+            else:
+                predicted = logits.argmax(dim=-1)
+            masked, predicted = unpack_predictions(predicted, candidates, layout)
+            matched, bonus = self._accept_greedy(masked, predicted)
+            commit_accept(candidates, matched, bonus)
+
+        return step
+
+    def _draft_and_pack(self, batch, dense, budget, graph_grid, *, probe_costs=None):
+        from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+            BuildRaggedVerifyWindow,
+        )
+
+        bs = len(batch.seq_lens)
+        # Run the original full B6 draft once, before choosing the target
+        # graph. The order matters: correction j needs the token from j-1.
+        confidence = self._dcut.run_draft(self.model_runner, dense)
+        layout = self._dcut.plan(
+            confidence,
+            budget,
+            graph_grid,
+            get_parallel().tp_group,
+            self._tp_sync,
+            probe_costs=probe_costs,
+        )
+        candidates = self.dfly.candidates_out[: bs * self.block_size].view(
+            bs, self.block_size
+        )
+        window = BuildRaggedVerifyWindow.execute(
+            batch=batch,
+            layout=layout,
+            draft_block_ids=candidates,
+            draft_tokens=candidates[:, 1:],
+            bs=bs,
+            device=self.device,
+            verify_num_draft_tokens=self.block_size,
+            model_runner=self.model_runner,
+        )
+        return window, layout, candidates
+
+    def _prepare_dcut(self, batch, draft_input, dense):
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            ragged_capture_num_tokens,
+        )
+
+        grid = ragged_capture_num_tokens(model_runner=self.model_runner)
+        budget = self._dcut.begin_step(len(batch.seq_lens), grid)
+        window, layout, _ = self._draft_and_pack(batch, dense, budget, grid)
+        batch.out_cache_loc = window.verify_cache_loc
+        packed = DFlashVerifyInput(
+            draft_token=window.verify_ids,
+            positions=window.positions,
+            draft_token_num=self.block_size,
+            ragged_verify_layout=layout,
+            live_seq_lens_cpu=batch.seq_lens_cpu,
+            iteration_ids=dense.iteration_ids,
+            iteration_cols=window.window_index,
+        )
+        return self._prepare_target(batch, draft_input, packed), layout
+
     def _forward_decode(self, batch: ScheduleBatch, on_publish, grammar_barrier):
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
@@ -480,6 +670,16 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
 
         verify_forward_batch = self._prepare_verify(batch, draft_input)
+        layout = None
+        if (
+            self._dcut is not None
+            and not batch.has_grammar
+            and self._plain_greedy(verify)
+            and envs.SGLANG_SIMULATE_ACC_LEN.get() <= 0
+        ):
+            verify_forward_batch, layout = self._prepare_dcut(
+                batch, draft_input, verify_forward_batch
+            )
         record_stream_each(
             (batch.input_ids, batch.out_cache_loc, verify_forward_batch.positions),
             fwd_stream,
@@ -490,6 +690,13 @@ class DFlyWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         target_predict = self._resolve_verify_logits(verify, logits_output)
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
+        accept_candidates = candidates
+        if layout is not None:
+            if target_predict is None:
+                target_predict = logits_output.next_token_logits.argmax(dim=-1)
+            accept_candidates, target_predict = unpack_predictions(
+                target_predict, candidates, layout
+            )
         grammar_tree = (
             GrammarTree.from_linear_chain(candidates) if batch.has_grammar else None
         )
@@ -510,7 +717,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             )
         else:
             num_correct_drafts, bonus_tokens = self._accept_greedy(
-                candidates, target_predict
+                accept_candidates, target_predict
             )
         out_tokens, commit_lens = commit_accept(
             candidates, num_correct_drafts, bonus_tokens
@@ -542,9 +749,12 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         if isinstance(self.model_runner.attn_backend, HybridLinearAttnBackend):
             self._commit_kda(batch, commit_lens)
-        source_rows = torch.arange(
-            bs, device=self.device, dtype=torch.int64
-        ) * width + num_correct_drafts.to(torch.int64)
+        starts = (
+            layout.extend_start_loc
+            if layout is not None
+            else torch.arange(bs, device=self.device, dtype=torch.int64) * width
+        )
+        source_rows = starts + num_correct_drafts.to(torch.int64)
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
 
@@ -630,6 +840,11 @@ class DFlyWorkerV2(BaseSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.FULL,
             live_seq_lens_cpu=batch.seq_lens_cpu,
         )
+        return self._prepare_target(batch, draft_input, verify_input)
+
+    def _prepare_target(self, batch, draft_input, verify_input):
+        # The physical KPool plan stays rectangular even for a packed target.
+        width = self.block_size
         seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
         if seq_lens_cpu is not None:
             batch.seq_lens_cpu = seq_lens_cpu + width
@@ -645,6 +860,18 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
+    @staticmethod
+    def _plain_greedy(verify: VerifyStep) -> bool:
+        info = verify.batch.sampling_info
+        return (
+            not verify.batch.return_logprob
+            and not verify.route.adjusts_logits
+            and (
+                info is None
+                or (info.is_all_greedy and info.sampling_mask_batch_indices is None)
+            )
+        )
+
     def _resolve_verify_logits(
         self, verify: VerifyStep, logits_output: LogitsProcessorOutput
     ) -> Optional[torch.Tensor]:
@@ -654,17 +881,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         if lp is None or logits is None or not lp.is_deferred_shard(logits):
             return None
 
-        batch = verify.batch
-        info = batch.sampling_info
-        if (
-            self._sharded_greedy_logits
-            and not batch.return_logprob
-            and not verify.route.adjusts_logits
-            and (
-                info is None
-                or (info.is_all_greedy and info.sampling_mask_batch_indices is None)
-            )
-        ):
+        if self._sharded_greedy_logits and self._plain_greedy(verify):
             target_predict = lp.deferred_argmax(logits)
             if not self._logged_sharded_greedy:
                 logger.info(

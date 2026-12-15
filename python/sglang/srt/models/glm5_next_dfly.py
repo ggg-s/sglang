@@ -404,9 +404,19 @@ class DFlyGlm53DraftModel(nn.Module):
             for i in self.dfly_config.target_kv_layers
         )
 
-    def _select_token(self, hidden):
+    def _select_token(self, hidden, *, with_confidence=False):
         head = self.lm_head
         shard = getattr(head, "shard_indices", None)
+        if with_confidence:
+            from sglang.srt.speculative.dfly_dcut import select_draft_token
+
+            if shard is None:
+                return select_draft_token(F.linear(hidden, head.weight), 0, None)
+            return select_draft_token(
+                F.linear(hidden, head.weight[: shard.num_org_elements]),
+                shard.org_vocab_start_index,
+                get_parallel().tp_group,
+            )
         if shard is None:
             return F.linear(hidden, head.weight).argmax(dim=-1)
         weight = head.weight[: shard.num_org_elements]
@@ -434,7 +444,9 @@ class DFlyGlm53DraftModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> None:
+        *,
+        with_confidence: bool = False,
+    ) -> torch.Tensor | None:
         width = self.dfly_config.block_size
         ids = input_ids.view(-1, width)
         request_ids = forward_batch.req_pool_indices[: ids.shape[0]]
@@ -462,6 +474,7 @@ class DFlyGlm53DraftModel(nn.Module):
                 correction_history, correction_valid = history, valid
         hidden = self.final_norm(collapsed)
         previous_embed = embeds[:, 0]
+        confidence = []
         block = history.new_empty((ids.shape[0], width, self.config.kv_lora_rank))
         for slot in range(width):
             corrected = self.hidden_correction(
@@ -473,11 +486,16 @@ class DFlyGlm53DraftModel(nn.Module):
                 slot,
             )
             if slot:
-                token = self._select_token(corrected)
+                if with_confidence:
+                    token, prob = self._select_token(corrected, with_confidence=True)
+                    confidence.append(prob)
+                else:
+                    token = self._select_token(corrected)
                 ids[:, slot].copy_(token)
                 if slot + 1 < width:
                     previous_embed = self.embed_tokens(token)
         self._finish_draft(input_ids)
+        return torch.stack(confidence, dim=1) if with_confidence else None
 
     def _finish_draft(self, input_ids: torch.Tensor) -> None:
         self.candidates_out[: input_ids.numel()].copy_(input_ids)

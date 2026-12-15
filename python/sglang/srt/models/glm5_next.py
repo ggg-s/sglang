@@ -1824,7 +1824,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
         dfly = getattr(self, "dfly", None)
-        if dfly is not None and forward_batch.forward_mode.is_target_verify():
+        # A packed D-Cut window already contains the fully corrected draft.
+        if (
+            dfly is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+        ):
             with (
                 speculative_moe_backend_context(),
                 speculative_moe_a2a_backend_context(),
